@@ -7,6 +7,7 @@ la libreria standard di Python.
 
 ![Anonimizzazione di un testo]
 <img width="1783" height="922" alt="image" src="https://github.com/user-attachments/assets/89a25809-fe32-443b-b177-ea0b9ce02471" />
+<img width="597" height="827" alt="image" src="https://github.com/user-attachments/assets/0a85b558-ab63-4100-b55b-d001354c94af" />
 
 
 ## Cosa fa

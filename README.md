@@ -6,7 +6,7 @@ l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il p
 la libreria standard di Python.
 
 ![Anonimizzazione di un testo]
-<img width="1783" height="917" alt="image" src="https://github.com/user-attachments/assets/905996c3-21b2-4fa1-b6ff-fb9fcde9d9e9" />
+<img width="1783" height="922" alt="image" src="https://github.com/user-attachments/assets/89a25809-fe32-443b-b177-ea0b9ce02471" />
 
 
 ## Cosa fa

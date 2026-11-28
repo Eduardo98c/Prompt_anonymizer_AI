@@ -5,9 +5,9 @@ un'intelligenza artificiale, sostituendo i dati sensibili con **dati falsi coere
 l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il programma non usa la rete e usa solo
 la libreria standard di Python.
 
-![Anonimizzazione di un testo]
-<img width="1783" height="922" alt="image" src="https://github.com/user-attachments/assets/89a25809-fe32-443b-b177-ea0b9ce02471" />
-<img width="597" height="827" alt="image" src="https://github.com/user-attachments/assets/0a85b558-ab63-4100-b55b-d001354c94af" />
+![Anonimizzazione di un testo](docs/Schermata_anonimizzatore_principale.png)
+![Mappatura testo originale e anonimizzato](docs/mappatura.png)
+
 
 
 ## Cosa fa
@@ -41,8 +41,7 @@ anonimizzati. Originale e anonimizzato sono affiancati e evidenziati; cambiando 
 senza rileggere il file. Quattro livelli di dettaglio, da «Compatto» a «Molto dettagliato». Se Wireshark è
 installato, `tshark` arricchisce le righe dei pacchetti; altrimenti funziona il lettore interno.
 
-![Sezione PCAP](docs/screenshot-pcap.png)
-<img width="1651" height="987" alt="image" src="https://github.com/user-attachments/assets/514dfda9-6260-4013-adea-3864ef6fedb3" />
+![Sezione PCAP](docs/Anonimizzatore_pcap.png)
 
 
 > Il pcap originale non viene riscritto: l'output è testo, pensato per essere incollato in una chat o allegato.

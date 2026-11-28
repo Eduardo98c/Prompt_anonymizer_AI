@@ -118,4 +118,4 @@ di `anonymizer/`: modifica il file unico e rigenera. Per contribuire con un'AI, 
 
 ## Licenza
 
-Da definire: aggiungi un file `LICENSE` prima di rendere pubblico il repository.
+Questo progetto è distribuito sotto la licenza **Apache License 2.0**. Consulta il file [LICENSE](LICENSE) per i dettagli completi.

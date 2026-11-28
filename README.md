@@ -41,8 +41,7 @@ anonimizzati. Originale e anonimizzato sono affiancati e evidenziati; cambiando 
 senza rileggere il file. Quattro livelli di dettaglio, da «Compatto» a «Molto dettagliato». Se Wireshark è
 installato, `tshark` arricchisce le righe dei pacchetti; altrimenti funziona il lettore interno.
 
-![Sezione PCAP](docs/screenshot-pcap.png)
-<img width="1651" height="987" alt="image" src="https://github.com/user-attachments/assets/514dfda9-6260-4013-adea-3864ef6fedb3" />
+![Sezione PCAP](docs/Anonimizzatore_pcap.png)
 
 
 > Il pcap originale non viene riscritto: l'output è testo, pensato per essere incollato in una chat o allegato.

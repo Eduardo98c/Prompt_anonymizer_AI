@@ -5,8 +5,8 @@ un'intelligenza artificiale, sostituendo i dati sensibili con **dati falsi coere
 l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il programma non usa la rete e usa solo
 la libreria standard di Python.
 
-![Anonimizzazione di un testo](docs/Schermata_anonimizzatore_principale.png)(docs/mappatura.png)
-!Mappatura testo originale e anonimizzato
+![Anonimizzazione di un testo](docs/Schermata_anonimizzatore_principale.png)
+!Mappatura testo originale e anonimizzato(docs/mappatura.png)
 
 
 

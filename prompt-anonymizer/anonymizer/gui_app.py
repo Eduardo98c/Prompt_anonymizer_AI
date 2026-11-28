@@ -22,6 +22,7 @@ from .session import SessionError, session_dumps, session_is_encrypted, session_
 from .terms import format_terms, merge_lines, parse_table, read_text_guess
 from .textio import Cancelled, ChangeIndex, FileLines, LARGE_TEXT, MAP_VIEW_MAX, PREVIEW_CHARS, TextLines, open_text_source, text_blocks
 if tk is not None:
+    from .gui_batch import BatchWindow
     from .gui_dialogs import ImportListDialog, VerifyDialog
     from .gui_pcap import PcapWindow
     from .gui_review import ReviewWindow
@@ -39,6 +40,7 @@ if tk is not None:
             self.pcap_cfg = dict(PCAP_DEFAULTS)
             self.tshark_path = ""
             self.pcap_win = None
+            self.batch_win = None
             self.vars = {k: tk.BooleanVar(value=d) for k, _, d in OPTIONS}
             self.persist = tk.BooleanVar(value=True)
             self.restore_numbers = tk.BooleanVar(value=True)
@@ -79,17 +81,18 @@ if tk is not None:
             bar.pack(fill="x")
             ttk.Button(bar, text="▶ Anonimizza", style="Accent.TButton", command=self.anonymize).pack(side="left")
             ttk.Button(bar, text="Copia", command=self.copy_out).pack(side="left", padx=6)
-            ttk.Button(bar, text="Incolla+anonimizza", command=self.paste_and_run).pack(side="left")
-            ttk.Button(bar, text="Apri file…", command=self.open_file).pack(side="left", padx=6)
-            ttk.Button(bar, text="📁 Anonimizza file…", command=self.anonymize_file).pack(side="left")
+            ttk.Button(bar, text="Incolla ▶", command=self.paste_and_run).pack(side="left")
+            ttk.Button(bar, text="Apri…", command=self.open_file).pack(side="left", padx=6)
+            ttk.Button(bar, text="📄 Da file…", command=self.anonymize_file).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save_out).pack(side="left")
             ttk.Button(bar, text="🔍 Revisione", command=self.open_review).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify_now).pack(side="left")
             ttk.Button(bar, text="📡 PCAP…", command=self.open_pcap).pack(side="left", padx=6)
+            ttk.Button(bar, text="🗂 Cartella…", command=self.open_batch).pack(side="left")
             ttk.Button(bar, text="Pulisci", command=self.clear).pack(side="left", padx=(0, 6))
-            ttk.Checkbutton(bar, text="Stessa mappatura tra i prompt",
+            ttk.Checkbutton(bar, text="Stessa mappatura",
                             variable=self.persist).pack(side="right")
-            ttk.Button(bar, text="Reset mappatura", command=self.reset_map).pack(side="right", padx=6)
+            ttk.Button(bar, text="Reset mappa", command=self.reset_map).pack(side="right", padx=6)
 
             body = ttk.PanedWindow(self, orient="horizontal")
             body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
@@ -1064,6 +1067,17 @@ if tk is not None:
                     messagebox.showinfo("Completato", f"File anonimizzato salvato in:\n{dst}\n\n{msg}\n\n{note}"
                                         + ("" if ctx else "\n\n(Revisione prima/dopo disponibile solo per file UTF-8.)"))
             self._run_task("Anonimizzo il file", func, finish, determinate=True)
+
+        def open_batch(self):
+            w = self.batch_win
+            if w is not None:
+                try:
+                    w.deiconify()
+                    w.lift()
+                    return
+                except tk.TclError:
+                    pass
+            self.batch_win = BatchWindow(self)
 
         def open_pcap(self):
             w = self.pcap_win

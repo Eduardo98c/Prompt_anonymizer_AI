@@ -26,12 +26,12 @@ Uso:
 
 Dipendenze: solo libreria standard. Opzionale: spaCy per un riconoscimento
 nomi piu' robusto (pip install spacy && python -m spacy download it_core_news_sm).
-
 """
 import base64
 import bisect
 from array import array
 import codecs
+import functools
 import hashlib
 import hmac
 import importlib
@@ -43,13 +43,18 @@ import queue
 import random
 import re
 import secrets
+import shutil
+import socket
 import string
+import struct
+import subprocess
 import sys
 import threading
 import time
 import uuid
 import zlib
 from collections import Counter, namedtuple
+# @module: compat | Import opzionali (Tkinter) con fallback: senza Tk il motore resta usabile da riga di comando
 
 try:
     import tkinter as tk
@@ -57,6 +62,7 @@ try:
     from tkinter.scrolledtext import ScrolledText
 except Exception:  # ambiente senza Tk: il motore resta utilizzabile (--cli)
     tk = None
+# @module: data_names | Dizionari statici: nomi/cognomi, liste di valori sicuri, dati per generare i falsi
 
 # ----------------------------------------------------------------------------
 # Dizionari
@@ -68,7 +74,7 @@ Emanuele Nicola Franco Sergio Mauro Marcello Gianluca Domenico Tommaso Edoardo G
 Filippo Leonardo Manuel Diego Valerio Cristian Christian Maurizio Raffaele Gianni Renato
 Bruno Ugo Dario Samuele Alessio Mattia Nicolò Pasquale Rocco Silvio Walter Giulio Cesare
 Marta Maria Anna Giulia Francesca Chiara Sara Laura Valentina Elena Martina Alessia
-Federica Silvia Paola Roberta Elisa Eduardo Simona Barbara Monica Daniela Cristina Claudia Stefania
+Federica Silvia Paola Roberta Elisa Simona Barbara Monica Daniela Cristina Claudia Stefania
 Michela Serena Alessandra Giorgia Elisabetta Veronica Ilaria Eleonora Angela Lucia
 Giovanna Teresa Patrizia Antonella Raffaella Manuela Cinzia Irene Beatrice Sofia
 Alice Ginevra Greta Emma Giada Noemi Caterina Carla Katia Debora Tiziana Sabrina
@@ -137,6 +143,7 @@ CODE_ALLOW = {"SHA1", "SHA256", "SHA512", "SHA384", "UTF8", "UTF16", "UTF32", "I
 TOKEN_PREFIXES = ("sk-ant-", "sk-proj-", "sk_live_", "sk_test_", "pk_live_", "pk_test_",
                   "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-",
                   "xoxa-", "xoxr-", "xoxs-", "AKIA", "ASIA", "AIza", "sk-", "eyJ")
+# @module: checks | Validatori matematici: Luhn, IBAN, codice fiscale, entropia di Shannon
 
 # ----------------------------------------------------------------------------
 # Utilita'
@@ -190,6 +197,7 @@ def cf_check(s15):
         v = ord(ch) - 48 if ch.isdigit() else ord(ch) - 65
         tot += _CF_ODD[v] if i % 2 == 0 else v
     return chr(65 + tot % 26)
+# @module: constants | Costanti condivise: gruppi/colori, tema GUI, elenco opzioni, priorita', tuple di risultato, DEFAULT_OPTS
 
 
 # ----------------------------------------------------------------------------
@@ -266,6 +274,7 @@ Match = namedtuple("Match", "start end cat prio extra")
 Item = namedtuple("Item", "start end out_start out_end cat orig fake")
 Result = namedtuple("Result", "text items")
 Finding = namedtuple("Finding", "kind cat value count line ctx")
+# @module: patterns | Espressioni regolari dei rilevatori (email, IP, MAC, date, token, SQL, numeri...)
 
 # ----------------------------------------------------------------------------
 # Espressioni regolari
@@ -327,6 +336,9 @@ RE_QKV = re.compile(
     r"""(?P<key>["'`]?[A-Za-z_][\w.\-]{0,60}["'`]?)[ \t]*(?:=>|:=|[:=])[ \t]*(?P<q>["'`])(?P<val>(?:\\.|(?!(?P=q))[^\n\\])*)(?P=q)""")
 RE_LKV = re.compile(
     r"""(?m)^(?P<pre>[ \t\-]*(?:export[ \t]+|set[ \t]+)?)(?P<key>[A-Za-z_][\w.\-]{0,60})[ \t]*(?P<sep>[:=])[ \t]*(?P<val>[^\s"'`#{\[<$%:@(][^\r\n#]*?)[ \t]*[,;]?[ \t]*$""")
+# chiave=valore "in linea", anche a meta' frase o riga (es. «..., password=abc, ...»): conta solo se la chiave e' sensibile
+RE_IKV = re.compile(
+    r"""(?<![\w.\-])(?=(?P<key>[A-Za-z_][\w.\-]{0,60}))(?P=key)[ \t]*[:=][ \t]*(?![/\\])(?P<val>[^\s"'`,;&<>()\[\]{}#=]{2,})""")
 RE_CLI = re.compile(
     r"""(?i)(?<![\w])--?(?:password|passwd|pwd|pass|token|secret|api[-_]?key|access[-_]?key)(?:=|[ \t]+)(?P<q>["']?)(?P<val>[^\s"']+)(?P=q)""")
 RE_SQLPW = re.compile(r"""(?i)(?:IDENTIFIED[ \t]+BY|PASSWORD)[ \t]+(?P<q>['"])(?P<val>[^'"\n]+)(?P=q)""")
@@ -421,6 +433,7 @@ RE_YEAR = re.compile(r"(?<![\w.,/:\-])(?:19[5-9]\d|20[0-4]\d)(?!\w)(?![.,]\d)")
 RE_NUM = re.compile(
     r"(?<![\w.,/:])(?<!\d-)(\d{1,3}(?:[.,']\d{3})+|\d+)(?:[.,](\d+))?"
     r"(?!\d)(?![.,]\d|[:/]\d|-\d)")
+# @module: faker | Generatore coerente di dati falsi/segnaposto (classe Faker) e categorie di chiavi sensibili
 
 PLACEHOLDER = re.compile(r"^(?:[\*xX•#\-_.]+|null|none|true|false|nan|undefined|nil|\?)$", re.I)
 
@@ -454,6 +467,7 @@ NON_PERSON = {"table", "file", "column", "class", "schema", "database", "db", "m
               "constraint", "role", "group", "team", "city", "plugin", "job", "task", "branch"}
 
 
+@functools.lru_cache(maxsize=4096)
 def key_category(key):
     k = key.strip("\"'`").split(".")[-1]
     k = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", k).lower()
@@ -1021,6 +1035,7 @@ class Faker:
         if cat in ("secret", "code"):
             return self._unique(lambda: self.fake_like(orig))
         return self._unique(lambda: self.fake_like(orig))
+# @module: textio | Lettura/scrittura testo a blocchi per file grandi, indici delle modifiche, limiti di dimensione
 
 
 # ----------------------------------------------------------------------------
@@ -1039,6 +1054,7 @@ MAP_VIEW_MAX = 3000            # righe di mappatura mostrate nella tabella
 
 class Cancelled(Exception):
     pass
+# @module: session | Salvataggio/caricamento (con password opzionale) della mappatura originale->falso
 
 
 # ----------------------------------------------------------------------------
@@ -1131,6 +1147,7 @@ def session_loads(text, password=None):
     if not isinstance(st, dict):
         raise SessionError("File di sessione senza dati.")
     return st
+# @module: textio
 
 
 def text_blocks(text, size=CHUNK_CHARS):
@@ -1378,6 +1395,7 @@ def find_line(src, needle, start, stop=None, step=2000, tick=None):
 
 
 _TERM_CACHE = {}
+# @module: terms | Termini personalizzati (word:/name:/regex:), import da CSV/TXT, unione di liste
 
 
 def term_patterns(terms, whole=False, batch=500):
@@ -1501,6 +1519,7 @@ def merge_lines(existing, new_lines):
     base = existing.rstrip("\n")
     txt = (base + "\n" if base else "") + "\n".join(add) + ("\n" if add else "")
     return (txt if add else existing), len(add), dup
+# @module: engine | Motore di anonimizzazione (classe Anonymizer): rilevamento, sostituzione, ripristino, verifica
 
 
 class Anonymizer:
@@ -1775,6 +1794,8 @@ class Anonymizer:
             if cat in ("email", "user", "host"):
                 v = v.split()[0] if v.split() else ""
             handle(m.group("key"), m.start("val"), m.start("val") + len(v), False)
+        for m in RE_IKV.finditer(text):
+            handle(m.group("key"), m.start("val"), m.end("val"), False)
 
     def _detect_inserts(self, text, add):
         n = len(text)
@@ -1912,14 +1933,15 @@ class Anonymizer:
             return any(m.start < e and m.end > s for s, e in ranges)
         if scope:
             ms = [m for m in ms if overlaps(m, scope)]
-        for s, e in force or []:
-            s, e = max(0, s), min(len(text), e)
+        for fr in force or []:
+            s, e = max(0, fr[0]), min(len(text), fr[1])
+            fcat = fr[2] if len(fr) > 2 else "custom"
             while s < e and text[s].isspace():
                 s += 1
             while e > s and text[e - 1].isspace():
                 e -= 1
             if e > s:
-                ms.append(Match(s, e, "custom", -1, None))
+                ms.append(Match(s, e, fcat, -1, None))
         if protect:
             ms = [m for m in ms if not overlaps(m, protect)]
         ms.sort(key=lambda m: (m.prio, -(m.end - m.start), m.start))
@@ -2064,9 +2086,11 @@ class Anonymizer:
                 keep.append(f)
         keep.sort(key=lambda f: (f.line, f.kind))
         return keep, trunc, notes
+# @module: constants
 
 
 DEFAULT_OPTS = {k: d for k, _, d in OPTIONS}
+# @module: config | Configurazione persistente e profili di regole (config_path, load/save, normalizzazione)
 
 
 # ----------------------------------------------------------------------------
@@ -2081,7 +2105,8 @@ def config_path():
         if sys.platform == "darwin" and base.endswith(os.path.join(".app", "Contents", "MacOS")):
             base = os.path.dirname(os.path.dirname(os.path.dirname(base)))
     else:
-        base = os.path.dirname(os.path.abspath(__file__))
+        main_file = getattr(sys.modules.get("__main__"), "__file__", None) or __file__
+        base = os.path.dirname(os.path.abspath(main_file))
     if not os.access(base, os.W_OK):   # cartella protetta (es. Program Files): uso la home
         base = os.path.expanduser("~")
     return os.path.join(base, name)
@@ -2098,13 +2123,1836 @@ def save_config(data, path=None):
 # Un profilo = spunte + opzioni dei numeri + termini da sostituire + valori da non toccare.
 DEFAULT_PROFILE_NAME = "Predefinito"
 MAX_PROFILE_NAME = 40
+# @module: pcap_defs | PCAP: errori, impostazioni di default, scelte e livelli di dettaglio, sanificazione
+
+
+# ============================================================================
+# PCAP -> testo anonimizzato per l'AI
+# ============================================================================
+class PcapError(Exception):
+    pass
+
+
+PCAP_DEFAULTS = {
+    "mac": True, "ip": True, "hosts": True, "users": True, "auth": True, "urls": True,
+    "keep_known": False, "show_ua": True, "hex": False,
+    "engine": "auto", "detail": "normal", "time": "relative", "unknown": "ascii",
+    "rules": {},          # altre regole del testo (nomi, email, SQL…): {chiave: bool}; mancante = come il profilo
+}
+# regole gia' coperte dai campi PCAP (non si ripetono nella scheda «Regole»)
+PCAP_COVERED = {"ip", "ip_mask", "mac", "hosts", "keep_known_hosts", "secrets", "kv", "urlcred", "entropy",
+                "placeholders"}
+# spente per default nei report (romperebbero la struttura: tempi, contatori, porte…), ma attivabili
+PCAP_RISKY = {"numbers", "dates_time", "dates_years", "codes", "sqlall"}
+PCAP_CHOICES = {
+    "engine": (("auto", "Automatico (tshark se c'e')"), ("internal", "Solo lettore interno"),
+               ("tshark", "tshark (Wireshark)")),
+    "detail": (("compact", "Compatto"), ("normal", "Normale"), ("full", "Dettagliato"),
+               ("max", "Molto dettagliato (tutto, report lungo)")),
+    "time": (("relative", "Solo tempi relativi"), ("absolute", "Aggiungi data/ora di inizio")),
+    "unknown": (("ascii", "Anteprima testo leggibile"), ("hide", "Solo dimensione, nessun contenuto")),
+}
+PCAP_FIELD_LABELS = (
+    ("mac", "MAC address (Ethernet, ARP, DHCP…)"),
+    ("ip", "Indirizzi IP (anche dentro ICMP, ARP, DHCP, DNS)"),
+    ("hosts", "Hostname e domini (DNS, SNI TLS, Host HTTP, certificati)"),
+    ("keep_known", "   ↳ ma non toccare domini pubblici noti (google.com…)"),
+    ("users", "Nomi utente e nomi macchina (FTP, DHCP, NetBIOS…)"),
+    ("auth", "Cookie, token, Authorization, community SNMP, password"),
+    ("urls", "Parametri e identificativi negli URL"),
+    ("show_ua", "Mostra gli User-Agent"),
+    ("hex", "Mostra i primi byte in esadecimale (contenuti sconosciuti)"),
+)
+PCAP_AUTO_PKTS = 300000      # fino a questo numero di pacchetti ricalcolo da solo al cambio delle spunte
+PCAP_DETAIL = {
+    "compact": dict(flows=60, dns=40, http=40, tls=40, other=30, packets=30, previews=10, talkers=8, tshark=60),
+    "normal": dict(flows=250, dns=150, http=150, tls=150, other=100, packets=150, previews=40, talkers=15, tshark=300),
+    "full": dict(flows=1500, dns=800, http=800, tls=800, other=600, packets=800, previews=200, talkers=30, tshark=1500),
+    "max": dict(flows=20000, dns=6000, http=6000, tls=6000, other=4000, packets=6000, previews=1500, talkers=100,
+                tshark=8000),
+}
+
+
+def sanitize_pcap(d):
+    out = dict(PCAP_DEFAULTS)
+    if isinstance(d, dict):
+        for k, dv in PCAP_DEFAULTS.items():
+            v = d.get(k)
+            if isinstance(dv, bool):
+                if isinstance(v, bool):
+                    out[k] = v
+            elif k in PCAP_CHOICES and v in dict(PCAP_CHOICES[k]):
+                out[k] = v
+        r = d.get("rules")
+        out["rules"] = {k: v for k, v in r.items() if k in DEFAULT_OPTS and isinstance(v, bool)} \
+            if isinstance(r, dict) else {}
+    else:
+        out["rules"] = {}
+    return out
+
+
+def pcap_rules(cfg, profile_opts):
+    """Valore effettivo di tutte le regole del testo per il report: scelta PCAP > profilo (le «rischiose» spente)."""
+    r = cfg.get("rules") or {}
+    return {k: bool(r[k]) if k in r else (False if k in PCAP_RISKY else bool(profile_opts.get(k, dv)))
+            for k, _lab, dv in OPTIONS if k not in PCAP_COVERED}
+# @module: pcap_reader | PCAP: lettore in streaming di pcap e pcapng
+
+
+# ---- lettura file -----------------------------------------------------------------
+def iter_pcap(path):
+    """Legge pcap e pcapng in streaming. Restituisce (ts, linktype, dati, lunghezza_originale, posizione_file)."""
+    with open(path, "rb") as f:
+        head = f.read(4)
+        if len(head) < 4:
+            raise PcapError("File vuoto o troncato.")
+        if head in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d"):
+            le = head in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1")
+            nano = head in (b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
+            end = "<" if le else ">"
+            hdr = f.read(20)
+            if len(hdr) < 20:
+                raise PcapError("Intestazione pcap troncata.")
+            link = struct.unpack(end + "HHiIII", hdr)[5] & 0x0FFFFFFF
+            hs = struct.Struct(end + "IIII")
+            div = 1e9 if nano else 1e6
+            read = f.read
+            while True:
+                h = read(16)
+                if len(h) < 16:
+                    return
+                sec, frac, incl, orig = hs.unpack(h)
+                if incl > 0x4000000:
+                    raise PcapError("Pacchetto con lunghezza assurda: file danneggiato?")
+                data = read(incl)
+                if len(data) < incl:
+                    return
+                yield sec + frac / div, link, data, orig, f.tell()
+        elif head == b"\x0a\x0d\x0d\x0a":
+            f.seek(0)
+            yield from _iter_pcapng(f)
+        elif head[:2] == b"\x1f\x8b":
+            raise PcapError("File compresso (.gz): decomprimilo prima.")
+        else:
+            raise PcapError("Non sembra un file pcap/pcapng (magic number non riconosciuto).")
+
+
+def _iter_pcapng(f):
+    end = "<"
+    ifaces = []            # (linktype, secondi per tick)
+    while True:
+        h = f.read(8)
+        if len(h) < 8:
+            return
+        if h[:4] == b"\x0a\x0d\x0d\x0a":                     # Section Header Block: byte order
+            rest = f.read(4)
+            if len(rest) < 4:
+                return
+            end = "<" if rest == b"\x4d\x3c\x2b\x1a" else ">"
+            btype, blen = 0x0A0D0D0A, struct.unpack(end + "I", h[4:8])[0]
+            body = rest + f.read(max(0, blen - 12 - 4))
+            f.read(4)
+            ifaces = []
+            continue
+        btype, blen = struct.unpack(end + "II", h)
+        if blen < 12 or blen > 0x10000000:
+            raise PcapError("Blocco pcapng non valido: file danneggiato?")
+        body = f.read(blen - 12)
+        f.read(4)
+        if btype == 1 and len(body) >= 8:                      # Interface Description Block
+            link = struct.unpack(end + "H", body[:2])[0]
+            res = 1e-6
+            i = 8
+            while i + 4 <= len(body):
+                code, ln = struct.unpack(end + "HH", body[i:i + 4])
+                if code == 0:
+                    break
+                if code == 9 and ln >= 1:
+                    v = body[i + 4]
+                    res = 2.0 ** -(v & 0x7F) if v & 0x80 else 10.0 ** -v
+                i += 4 + ((ln + 3) & ~3)
+            ifaces.append((link, res))
+        elif btype == 6 and len(body) >= 20:                   # Enhanced Packet Block
+            iid, th, tl, cap, orig = struct.unpack(end + "IIIII", body[:20])
+            link, res = ifaces[iid] if iid < len(ifaces) else (1, 1e-6)
+            yield ((th << 32) | tl) * res, link, body[20:20 + cap], orig, f.tell()
+        elif btype == 3 and len(body) >= 4:                    # Simple Packet Block
+            orig = struct.unpack(end + "I", body[:4])[0]
+            link = ifaces[0][0] if ifaces else 1
+            yield 0.0, link, body[4:4 + orig], orig, f.tell()
+# @module: pcap_dissect | PCAP: dissezione L2-L4 (Ethernet, VLAN, IPv4/6, TCP, UDP, ICMP), entropia, stringhe leggibili
+
+
+# ---- decodifica livelli bassi -------------------------------------------------------
+IP_PROTOS = {1: "ICMP", 2: "IGMP", 4: "IPIP", 6: "TCP", 17: "UDP", 41: "IPv6-in-IP", 47: "GRE", 50: "ESP",
+             51: "AH", 58: "ICMPv6", 88: "EIGRP", 89: "OSPF", 103: "PIM", 112: "VRRP", 132: "SCTP"}
+TCP_FLAG_NAMES = ((1, "FIN"), (2, "SYN"), (4, "RST"), (8, "PSH"), (16, "ACK"), (32, "URG"), (64, "ECE"), (128, "CWR"))
+PORT_NAMES = {20: "FTP-data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 67: "DHCP", 68: "DHCP",
+              69: "TFTP", 80: "HTTP", 88: "Kerberos", 110: "POP3", 111: "RPC", 119: "NNTP", 123: "NTP",
+              135: "MS-RPC", 137: "NBNS", 138: "NetBIOS-DGM", 139: "NetBIOS-SSN", 143: "IMAP", 161: "SNMP",
+              162: "SNMP-trap", 389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 500: "IKE", 514: "Syslog",
+              515: "LPD", 587: "SMTP-sub", 636: "LDAPS", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL", 1521: "Oracle",
+              1723: "PPTP", 1883: "MQTT", 1900: "SSDP", 3306: "MySQL", 3389: "RDP", 4500: "IPsec-NAT",
+              5060: "SIP", 5353: "mDNS", 5355: "LLMNR", 5432: "PostgreSQL", 5900: "VNC", 6379: "Redis",
+              8080: "HTTP-alt", 8443: "HTTPS-alt", 8883: "MQTTS", 9200: "Elasticsearch", 27017: "MongoDB"}
+TEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 587: "SMTP", 110: "POP3", 143: "IMAP", 119: "NNTP",
+              514: "Syslog", 6667: "IRC", 5060: "SIP"}
+
+
+def _ip4(b):
+    return socket.inet_ntoa(b)
+
+
+def _ip6(b):
+    return socket.inet_ntop(socket.AF_INET6, b)
+
+
+def tcp_flags_text(fl):
+    return ",".join(n for bit, n in TCP_FLAG_NAMES if fl & bit) or "-"
+
+
+def dissect(link, data):
+    """Decodifica L2-L4. Restituisce un dict (chiavi: len, proto, src, dst, sport, dport, flags, seq, ack,
+    payload, smac, dmac, vlan, ttl, ipproto, icmp...). Non solleva eccezioni."""
+    pk = {"len": len(data), "proto": "?"}
+    try:
+        n = len(data)
+        off, etype = 0, None
+        if link == 1:
+            if n < 14:
+                pk["proto"] = "Ethernet-trunc"
+                return pk
+            pk["dmac"], pk["smac"] = data[0:6].hex(":"), data[6:12].hex(":")
+            etype, off = (data[12] << 8) | data[13], 14
+            while etype in (0x8100, 0x88A8, 0x9100) and n >= off + 4:
+                pk["vlan"] = ((data[off] << 8) | data[off + 1]) & 0xFFF
+                etype, off = (data[off + 2] << 8) | data[off + 3], off + 4
+        elif link == 113:
+            if n < 16:
+                return pk
+            al = (data[4] << 8) | data[5]
+            if 0 < al <= 8:
+                pk["smac"] = data[6:6 + al].hex(":")
+            etype, off = (data[14] << 8) | data[15], 16
+        elif link == 276:
+            if n < 20:
+                return pk
+            etype, off = (data[0] << 8) | data[1], 20
+        elif link in (101, 228, 229, 12, 14):
+            if n < 1:
+                return pk
+            etype = 0x86DD if (link == 229 or (data[0] >> 4) == 6) else 0x0800
+        elif link in (0, 108):
+            if n < 4:
+                return pk
+            fam = struct.unpack("<I", data[:4])[0]
+            if fam > 255:
+                fam = struct.unpack(">I", data[:4])[0]
+            etype, off = (0x0800 if fam == 2 else 0x86DD), 4
+        else:
+            pk["proto"] = f"link{link}"
+            pk["unsupported"] = True
+            return pk
+        if etype == 0x0800:
+            _dissect_ipv4(pk, data, off, n)
+        elif etype == 0x86DD:
+            _dissect_ipv6(pk, data, off, n)
+        elif etype == 0x0806:
+            pk["proto"] = "ARP"
+            if n - off >= 28:
+                op = (data[off + 6] << 8) | data[off + 7]
+                hl, pl = data[off + 4], data[off + 5]
+                if hl == 6 and pl == 4:
+                    pk["arp"] = (op, data[off + 8:off + 14].hex(":"), _ip4(data[off + 14:off + 18]),
+                                 data[off + 18:off + 24].hex(":"), _ip4(data[off + 24:off + 28]))
+        elif etype is not None and etype <= 1500:
+            pk["proto"] = "LLC"
+        elif etype == 0x88CC:
+            pk["proto"] = "LLDP"
+        elif etype in (0x8863, 0x8864):
+            pk["proto"] = "PPPoE"
+        elif etype in (0x8100,):
+            pk["proto"] = "VLAN"
+        else:
+            pk["proto"] = f"ETH-0x{etype:04x}"
+    except (IndexError, struct.error, OSError, ValueError):
+        pk["malformed"] = True
+    return pk
+
+
+def _dissect_ipv4(pk, data, off, n):
+    if n - off < 20:
+        pk["proto"] = "IPv4-trunc"
+        return
+    ihl = (data[off] & 15) * 4
+    tot = (data[off + 2] << 8) | data[off + 3]
+    fl = (data[off + 6] << 8) | data[off + 7]
+    pk.update(ver=4, ttl=data[off + 8], ipproto=data[off + 9],
+              src=_ip4(data[off + 12:off + 16]), dst=_ip4(data[off + 16:off + 20]))
+    end = off + tot if 20 <= tot <= n - off else n
+    if (fl & 0x1FFF) > 0:
+        pk["proto"] = "IPv4-frag"
+        pk["frag"] = True
+        return
+    _dissect_l4(pk, pk["ipproto"], data[off + ihl:end])
+
+
+def _dissect_ipv6(pk, data, off, n):
+    if n - off < 40:
+        pk["proto"] = "IPv6-trunc"
+        return
+    nxt = data[off + 6]
+    plen = (data[off + 4] << 8) | data[off + 5]
+    pk.update(ver=6, ttl=data[off + 7], src=_ip6(data[off + 8:off + 24]), dst=_ip6(data[off + 24:off + 40]))
+    start = off + 40
+    for _ in range(8):
+        if nxt in (0, 43, 60):
+            ln = (data[start + 1] + 1) * 8
+            nxt, start = data[start], start + ln
+        elif nxt == 51:
+            ln = (data[start + 1] + 2) * 4
+            nxt, start = data[start], start + ln
+        elif nxt == 44:
+            if (((data[start + 2] << 8) | data[start + 3]) >> 3) > 0:
+                pk["proto"], pk["frag"] = "IPv6-frag", True
+                return
+            nxt, start = data[start], start + 8
+        else:
+            break
+    pk["ipproto"] = nxt
+    end = off + 40 + plen if plen else n
+    _dissect_l4(pk, nxt, data[start:min(end, n)])
+
+
+def _dissect_l4(pk, proto, l4):
+    if proto == 6 and len(l4) >= 20:
+        sport, dport, seq, ack = struct.unpack_from("!HHII", l4, 0)
+        doff = (l4[12] >> 4) * 4
+        pk.update(proto="TCP", sport=sport, dport=dport, seq=seq, ack=ack, flags=l4[13],
+                  win=(l4[14] << 8) | l4[15], payload=l4[doff:] if doff >= 20 else b"")
+    elif proto == 17 and len(l4) >= 8:
+        sport, dport, ln = struct.unpack_from("!HHH", l4, 0)
+        pk.update(proto="UDP", sport=sport, dport=dport, payload=l4[8:ln] if 8 <= ln <= len(l4) else l4[8:])
+    elif proto in (1, 58) and len(l4) >= 4:
+        pk.update(proto="ICMP" if proto == 1 else "ICMPv6", icmp=(l4[0], l4[1]), payload=l4[8:])
+    else:
+        pk["proto"] = IP_PROTOS.get(proto, f"IP-{proto}")
+        pk["payload"] = l4
+
+
+# ---- utilita' sui contenuti ---------------------------------------------------------------
+def printable_ratio(b):
+    if not b:
+        return 0.0
+    ok = sum(1 for c in b[:512] if 32 <= c < 127 or c in (9, 10, 13))
+    return ok / min(len(b), 512)
+
+
+def entropy(b):
+    b = b[:512]
+    if not b:
+        return 0.0
+    c = Counter(b)
+    n = len(b)
+    return -sum(v / n * math.log2(v / n) for v in c.values())
+
+
+_RE_ASCII_RUN = re.compile(rb"[\x20-\x7e]{4,}")
+_RE_U16_RUN = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+
+
+def ascii_runs(b, limit=160):
+    """Sequenze di caratteri leggibili (ASCII e UTF-16LE) in un blocco binario."""
+    out = []
+    tot = 0
+    for rx, u16 in ((_RE_ASCII_RUN, False), (_RE_U16_RUN, True)):
+        for m in rx.finditer(b[:2048]):
+            s = m.group().decode("utf-16-le" if u16 else "ascii", "replace")
+            out.append(s)
+            tot += len(s)
+            if tot >= limit:
+                return out
+    return out
+# @module: pcap_protocols | PCAP: parser applicativi (DNS, HTTP, TLS, DHCP, SNMP, NBNS, ICMP)
+
+
+# ---- DNS -------------------------------------------------------------------------------------
+DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV",
+             41: "OPT", 43: "DS", 46: "RRSIG", 47: "NSEC", 48: "DNSKEY", 65: "HTTPS", 255: "ANY", 252: "AXFR"}
+DNS_RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
+
+
+def _dns_name(d, pos):
+    labels, jumped, end, guard = [], False, pos, 0
+    while True:
+        guard += 1
+        if guard > 64 or pos >= len(d):
+            raise ValueError("nome DNS non valido")
+        ln = d[pos]
+        if ln == 0:
+            if not jumped:
+                end = pos + 1
+            break
+        if ln & 0xC0 == 0xC0:
+            ptr = ((ln & 0x3F) << 8) | d[pos + 1]
+            if not jumped:
+                end = pos + 2
+            pos, jumped = ptr, True
+            continue
+        labels.append(d[pos + 1:pos + 1 + ln].decode("utf-8", "replace"))
+        pos += 1 + ln
+    return ".".join(labels), end
+
+
+def parse_dns(d):
+    """-> dict(id, qr, rcode, qd=[(nome, tipo)], an=[(nome, tipo, kind, valore)]) oppure None."""
+    if len(d) < 12:
+        return None
+    tid, fl, qd, an, ns, ar = struct.unpack("!HHHHHH", d[:12])
+    if qd > 20 or an > 200:
+        return None
+    pos, qs, ans = 12, [], []
+    try:
+        for _ in range(qd):
+            name, pos = _dns_name(d, pos)
+            qt = struct.unpack("!H", d[pos:pos + 2])[0]
+            qs.append((name, qt))
+            pos += 4
+        for _ in range(an):
+            name, pos = _dns_name(d, pos)
+            rt, _cl, _ttl, rl = struct.unpack("!HHIH", d[pos:pos + 10])
+            pos += 10
+            rd = d[pos:pos + rl]
+            kind, val = "raw", f"{rl}B"
+            if rt == 1 and rl == 4:
+                kind, val = "ip", _ip4(rd)
+            elif rt == 28 and rl == 16:
+                kind, val = "ip", _ip6(rd)
+            elif rt in (2, 5, 12):
+                kind, val = "host", _dns_name(d, pos)[0]
+            elif rt == 15:
+                kind, val = "host", _dns_name(d, pos + 2)[0]
+            elif rt == 33:
+                kind, val = "host", _dns_name(d, pos + 6)[0]
+            elif rt == 16:
+                kind, val = "text", b"".join(rd[i + 1:i + 1 + rd[i]] for i in _txt_idx(rd)).decode("utf-8", "replace")
+            elif rt == 6:
+                kind, val = "host", _dns_name(d, pos)[0]
+            ans.append((name, rt, kind, val))
+            pos += rl
+    except (ValueError, IndexError, struct.error):
+        pass
+    return {"id": tid, "qr": bool(fl & 0x8000), "rcode": fl & 15, "qd": qs, "an": ans}
+
+
+def _txt_idx(rd):
+    i, out = 0, []
+    while i < len(rd):
+        out.append(i)
+        i += 1 + rd[i]
+    return out
+
+
+def arpa_to_ip(name):
+    """4.3.2.1.in-addr.arpa -> 1.2.3.4 ; ...ip6.arpa -> IPv6. None se non e' un nome inverso."""
+    low = name.lower().rstrip(".")
+    try:
+        if low.endswith(".in-addr.arpa"):
+            p = low[:-13].split(".")
+            if 1 <= len(p) <= 4 and all(x.isdigit() for x in p):
+                return ".".join(reversed(p)) if len(p) == 4 else None
+        if low.endswith(".ip6.arpa"):
+            p = low[:-9].split(".")
+            if len(p) == 32:
+                h = "".join(reversed(p))
+                return str(ipaddress.IPv6Address(int(h, 16)))
+    except ValueError:
+        return None
+    return None
+
+
+# ---- HTTP -----------------------------------------------------------------------------------------
+HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE ")
+
+
+def parse_http(p):
+    """-> dict(kind, line=(a,b,c), hdrs=[(nome,valore)], body=bytes) oppure None."""
+    if not (p.startswith(HTTP_METHODS) or p.startswith(b"HTTP/1.")):
+        return None
+    head, sep, body = p.partition(b"\r\n\r\n")
+    if not sep:
+        head, sep, body = p.partition(b"\n\n")
+    lines = head.decode("latin-1").splitlines()
+    if not lines:
+        return None
+    first = lines[0].split(" ", 2)
+    if len(first) < 2:
+        return None
+    hdrs = []
+    for ln in lines[1:60]:
+        k, _, v = ln.partition(":")
+        if _ and k.strip():
+            hdrs.append((k.strip(), v.strip()))
+    kind = "rsp" if lines[0].startswith("HTTP/") else "req"
+    return {"kind": kind, "line": (first + ["", ""])[:3], "hdrs": hdrs, "body": body}
+
+
+# ---- TLS --------------------------------------------------------------------------------------------
+TLS_VERSIONS = {0x0300: "SSL3", 0x0301: "TLS1.0", 0x0302: "TLS1.1", 0x0303: "TLS1.2", 0x0304: "TLS1.3"}
+TLS_CIPHERS = {
+    0x1301: "TLS_AES_128_GCM_SHA256", 0x1302: "TLS_AES_256_GCM_SHA384", 0x1303: "TLS_CHACHA20_POLY1305_SHA256",
+    0xC02B: "ECDHE-ECDSA-AES128-GCM-SHA256", 0xC02C: "ECDHE-ECDSA-AES256-GCM-SHA384",
+    0xC02F: "ECDHE-RSA-AES128-GCM-SHA256", 0xC030: "ECDHE-RSA-AES256-GCM-SHA384",
+    0xCCA8: "ECDHE-RSA-CHACHA20-POLY1305", 0xCCA9: "ECDHE-ECDSA-CHACHA20-POLY1305",
+    0xC013: "ECDHE-RSA-AES128-SHA", 0xC014: "ECDHE-RSA-AES256-SHA", 0x009C: "RSA-AES128-GCM-SHA256",
+    0x009D: "RSA-AES256-GCM-SHA384", 0x002F: "RSA-AES128-SHA", 0x0035: "RSA-AES256-SHA",
+    0x000A: "RSA-3DES-EDE-CBC-SHA", 0x0005: "RSA-RC4-128-SHA", 0x0004: "RSA-RC4-128-MD5",
+}
+TLS_ALERTS = {0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac", 40: "handshake_failure",
+              42: "bad_certificate", 43: "unsupported_certificate", 44: "certificate_revoked",
+              45: "certificate_expired", 46: "certificate_unknown", 47: "illegal_parameter",
+              48: "unknown_ca", 49: "access_denied", 50: "decode_error", 70: "protocol_version",
+              71: "insufficient_security", 80: "internal_error", 86: "inappropriate_fallback",
+              90: "user_canceled", 112: "unrecognized_name"}
+
+
+def looks_like_tls(p):
+    if len(p) < 6 or p[0] not in (20, 21, 22, 23) or p[1] != 3 or p[2] > 4:
+        return False
+    return (p[3] << 8 | p[4]) <= 16640
+
+
+def _is_grease(v):
+    return (v & 0x0F0F) == 0x0A0A and (v >> 8) == (v & 0xFF)
+
+
+def _der_strings(der, oid):
+    """Valori stringa che seguono un OID (es. CN = 55 04 03) in un certificato DER, in ordine."""
+    out, i = [], 0
+    while True:
+        i = der.find(oid, i)
+        if i < 0:
+            return out
+        i += len(oid)
+        if i + 2 <= len(der) and der[i] in (0x0C, 0x13, 0x16, 0x14, 0x1E):
+            ln = der[i + 1]
+            if ln < 0x80:
+                out.append(der[i + 2:i + 2 + ln].decode("utf-8", "replace"))
+
+
+def _der_san(der):
+    i = der.find(b"\x55\x1d\x11")
+    out = []
+    if i < 0:
+        return out
+    seg = der[i + 3:i + 3 + 600]
+    j = 0
+    while j < len(seg) - 2 and len(out) < 8:
+        if seg[j] == 0x82 and 0 < seg[j + 1] < 0x80 and j + 2 + seg[j + 1] <= len(seg):
+            s = seg[j + 2:j + 2 + seg[j + 1]]
+            if all(32 < c < 127 for c in s):
+                out.append(s.decode("ascii"))
+                j += 2 + seg[j + 1]
+                continue
+        j += 1
+    return out
+
+
+def parse_tls(p, tls):
+    """Aggiorna il dict tls con quanto si riesce a leggere dai record in p. Restituisce True se ha trovato TLS."""
+    found = False
+    while len(p) >= 5 and p[0] in (20, 21, 22, 23) and p[1] == 3:
+        ct, ln = p[0], (p[3] << 8) | p[4]
+        rec, p = p[5:5 + ln], p[5 + ln:]
+        found = True
+        try:
+            if ct == 22:
+                _tls_handshake(rec, tls)
+            elif ct == 21 and len(rec) >= 2:
+                tls.setdefault("alerts", []).append(TLS_ALERTS.get(rec[1], f"alert{rec[1]}") +
+                                                    ("(fatal)" if rec[0] == 2 else ""))
+            elif ct == 23:
+                tls["appdata"] = tls.get("appdata", 0) + 1
+        except (IndexError, struct.error):
+            pass
+    return found
+
+
+def _tls_handshake(rec, tls):
+    while len(rec) >= 4:
+        ht, hl = rec[0], int.from_bytes(rec[1:4], "big")
+        body, rec = rec[4:4 + hl], rec[4 + hl:]
+        if ht == 1 and len(body) > 38:                                   # ClientHello
+            ver = (body[0] << 8) | body[1]
+            i = 34
+            i += 1 + body[i]
+            cl = (body[i] << 8) | body[i + 1]
+            tls["ciphers"] = cl // 2
+            i += 2 + cl
+            i += 1 + body[i]
+            tls["chver"] = TLS_VERSIONS.get(ver, f"0x{ver:04x}")
+            if i + 2 <= len(body):
+                el = (body[i] << 8) | body[i + 1]
+                j, end = i + 2, min(len(body), i + 2 + el)
+                while j + 4 <= end:
+                    et, elen = (body[j] << 8) | body[j + 1], (body[j + 2] << 8) | body[j + 3]
+                    ed = body[j + 4:j + 4 + elen]
+                    if et == 0 and len(ed) > 5:
+                        tls["sni"] = ed[5:5 + ((ed[3] << 8) | ed[4])].decode("ascii", "replace")
+                    elif et == 16 and len(ed) > 2:
+                        k, al = 2, []
+                        while k < len(ed):
+                            al.append(ed[k + 1:k + 1 + ed[k]].decode("ascii", "replace"))
+                            k += 1 + ed[k]
+                        tls["alpn"] = al
+                    elif et == 43 and len(ed) > 1:
+                        vs = [(ed[k] << 8) | ed[k + 1] for k in range(1, len(ed) - 1, 2)]
+                        vs = [v for v in vs if not _is_grease(v)]
+                        if vs:
+                            tls["chver"] = TLS_VERSIONS.get(max(vs), f"0x{max(vs):04x}")
+                    j += 4 + elen
+        elif ht == 2 and len(body) > 38:                                 # ServerHello
+            ver = (body[0] << 8) | body[1]
+            i = 34
+            i += 1 + body[i]
+            cs = (body[i] << 8) | body[i + 1]
+            tls["cipher"] = TLS_CIPHERS.get(cs, f"0x{cs:04x}")
+            tls["ver"] = TLS_VERSIONS.get(ver, f"0x{ver:04x}")
+            i += 3
+            if i + 2 <= len(body):
+                el = (body[i] << 8) | body[i + 1]
+                j, end = i + 2, min(len(body), i + 2 + el)
+                while j + 4 <= end:
+                    et, elen = (body[j] << 8) | body[j + 1], (body[j + 2] << 8) | body[j + 3]
+                    if et == 43 and elen == 2:
+                        v = (body[j + 4] << 8) | body[j + 5]
+                        tls["ver"] = TLS_VERSIONS.get(v, f"0x{v:04x}")
+                    j += 4 + elen
+        elif ht == 11 and len(body) > 6 and "cn" not in tls:             # Certificate (TLS <= 1.2)
+            cl = int.from_bytes(body[3:6], "big")
+            der = body[6:6 + cl]
+            cns = _der_strings(der, b"\x55\x04\x03")
+            if cns:
+                tls["cn"] = cns[:2]
+            san = _der_san(der)
+            if san:
+                tls["san"] = san
+
+
+# ---- altri protocolli ------------------------------------------------------------------------------------
+DHCP_TYPES = {1: "DISCOVER", 2: "OFFER", 3: "REQUEST", 4: "DECLINE", 5: "ACK", 6: "NAK", 7: "RELEASE", 8: "INFORM"}
+
+
+def parse_dhcp(p):
+    if len(p) < 240 or p[236:240] != b"\x63\x82\x53\x63":
+        return None
+    hl = min(p[2], 16)
+    ev = {"op": "request" if p[0] == 1 else "reply", "mac": p[28:28 + hl].hex(":"),
+          "ciaddr": _ip4(p[12:16]), "yiaddr": _ip4(p[16:20]), "giaddr": _ip4(p[24:28])}
+    i = 240
+    while i + 2 <= len(p):
+        code = p[i]
+        if code == 255:
+            break
+        if code == 0:
+            i += 1
+            continue
+        ln = p[i + 1]
+        v = p[i + 2:i + 2 + ln]
+        if code == 53 and ln == 1:
+            ev["type"] = DHCP_TYPES.get(v[0], str(v[0]))
+        elif code == 12:
+            ev["hostname"] = v.decode("latin-1").strip("\x00")
+        elif code == 50 and ln == 4:
+            ev["req_ip"] = _ip4(v)
+        elif code == 54 and ln == 4:
+            ev["server"] = _ip4(v)
+        elif code == 60:
+            ev["vendor"] = v.decode("latin-1")
+        elif code == 15:
+            ev["domain"] = v.decode("latin-1").strip("\x00")
+        elif code == 3 and ln >= 4:
+            ev["router"] = _ip4(v[:4])
+        elif code == 6 and ln >= 4:
+            ev["dns"] = [_ip4(v[k:k + 4]) for k in range(0, min(ln, 16) - 3, 4)]
+        elif code == 51 and ln == 4:
+            ev["lease"] = int.from_bytes(v, "big")
+        i += 2 + ln
+    return ev
+
+
+SNMP_PDUS = {0xA0: "GetRequest", 0xA1: "GetNextRequest", 0xA2: "Response", 0xA3: "SetRequest", 0xA4: "Trap-v1",
+             0xA5: "GetBulkRequest", 0xA6: "InformRequest", 0xA7: "Trap-v2"}
+
+
+def parse_snmp(p):
+    try:
+        if p[0] != 0x30:
+            return None
+        i = 2 if p[1] < 0x80 else 2 + (p[1] & 0x7F)
+        if p[i] != 0x02:
+            return None
+        ver = p[i + 2]
+        i += 2 + p[i + 1]
+        if p[i] != 0x04:
+            return None
+        cl = p[i + 1]
+        comm = p[i + 2:i + 2 + cl].decode("latin-1")
+        pdu = SNMP_PDUS.get(p[i + 2 + cl], "pdu")
+        return {"ver": {0: "v1", 1: "v2c", 3: "v3"}.get(ver, "?"), "community": comm, "pdu": pdu}
+    except IndexError:
+        return None
+
+
+def parse_nbns(p):
+    """Nome NetBIOS del primo quesito (codifica 'first level')."""
+    try:
+        if len(p) < 46 or p[12] != 0x20:
+            return None
+        enc = p[13:45]
+        raw = bytes(((enc[k] - 65) << 4) | (enc[k + 1] - 65) for k in range(0, 32, 2))
+        return raw[:15].decode("latin-1").rstrip(" \x00"), raw[15]
+    except (IndexError, ValueError):
+        return None
+
+
+ICMP_NAMES = {(0, 0): "echo-reply", (8, 0): "echo-request", (11, 0): "ttl-exceeded", (11, 1): "reassembly-timeout",
+              (3, 0): "net-unreachable", (3, 1): "host-unreachable", (3, 2): "protocol-unreachable",
+              (3, 3): "port-unreachable", (3, 4): "frag-needed", (3, 13): "admin-prohibited", (5, 0): "redirect-net",
+              (5, 1): "redirect-host", (4, 0): "source-quench", (12, 0): "param-problem"}
+ICMP6_NAMES = {128: "echo-request", 129: "echo-reply", 1: "unreachable", 2: "packet-too-big", 3: "time-exceeded",
+               133: "router-solicitation", 134: "router-advertisement", 135: "neighbor-solicitation",
+               136: "neighbor-advertisement", 143: "mld-report"}
+
+
+def icmp_name(proto, t, c):
+    if proto == "ICMPv6":
+        return ICMP6_NAMES.get(t, f"type{t}/{c}")
+    return ICMP_NAMES.get((t, c)) or ICMP_NAMES.get((t, 0), f"type{t}") + (f"/code{c}" if c else "")
+# @module: pcap_analyzer | PCAP: tracciamento dei flussi, eventi applicativi e anomalie (PcapAnalyzer)
+
+
+_TEXT_SECRETS = (
+    (re.compile(r"^(USER|user)\s+(\S.*)$"), (None, "user")),
+    (re.compile(r"^(PASS|pass)\s+(\S.*)$"), (None, "secret")),
+    (re.compile(r"^(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2)\s+)(\S.*)$", re.I), (None, "secret")),
+    (re.compile(r"^(\S+\s+LOGIN\s+)(\S+)(\s+\S.*)?$", re.I), (None, "user")),
+)
+
+
+# ---- analisi: flussi ed eventi ----------------------------------------------------------------------------
+class PcapFlow:
+    __slots__ = ("id", "proto", "a", "pa", "b", "pb", "t0", "t1", "pk", "by", "fl", "syn", "synack", "fin", "rst",
+                 "retr", "mx", "app", "host", "tls", "prev", "txt", "n_dns", "pay")
+
+    def __init__(self, fid, proto, a, pa, b, pb, t):
+        self.id, self.proto, self.a, self.pa, self.b, self.pb, self.t0, self.t1 = fid, proto, a, pa, b, pb, t, t
+        self.pk, self.by, self.fl, self.mx = [0, 0], [0, 0], [0, 0], [None, None]
+        self.syn = self.synack = self.fin = self.rst = self.retr = self.prev = self.txt = self.n_dns = 0
+        self.app = self.host = self.tls = None
+        self.pay = 0
+
+
+SPECIAL_IPS = {"0.0.0.0", "255.255.255.255", "127.0.0.1", "::", "::1"}
+
+
+def is_special_ip(v):
+    if v in SPECIAL_IPS or v.startswith("127."):
+        return True
+    try:
+        ip = ipaddress.ip_address(v)
+    except ValueError:
+        return False
+    return ip.is_multicast or ip.is_unspecified or ip.is_loopback
+
+
+def is_special_mac(v):
+    v = v.lower()
+    return v in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00") or v.startswith(("01:00:5e", "33:33:", "01:80:c2", "01:00:0c"))
+
+
+def is_safe_host(v):
+    low = v.lower().rstrip(".")
+    return low == "localhost" or any(low == s or low.endswith("." + s) for s in SAFE_HOSTS)
+
+
+class PcapAnalyzer:
+    """Legge i pacchetti uno alla volta e accumula flussi, eventi applicativi e anomalie
+    (la memoria resta limitata anche con milioni di pacchetti)."""
+    MAX_FLOWS = 300_000
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.cap = PCAP_DETAIL[cfg.get("detail", "normal")]
+        self.t0 = self.t1 = None
+        self.pkts = self.bytes = 0
+        self.proto, self.links, self.unsup = Counter(), Counter(), Counter()
+        self.flows, self.flow_list, self.flows_dropped = {}, [], 0
+        self.talk = {}
+        self.dns, self.http, self.dhcp, self.arp, self.icmp, self.other, self.preview = {}, [], [], {}, {}, [], []
+        self.n_http = self.n_other = self.n_preview = 0
+        self.samples = []
+        self.arp_macs = {}
+        self.macs = {}              # ip -> Counter dei MAC sorgente visti con quell'IP
+        self.anom = Counter()
+        self.anom_ex = {}
+        self.malformed = 0
+
+    # -- utilita' ---------------------------------------------------------------------------------
+    def _anom(self, key, example=None):
+        self.anom[key] += 1
+        if example is not None and key not in self.anom_ex:
+            self.anom_ex[key] = example
+
+    def _flow(self, pk, t, ip_src, ip_dst):
+        proto = pk["proto"]
+        sp, dp = pk.get("sport", 0), pk.get("dport", 0)
+        k1, k2 = (ip_src, sp), (ip_dst, dp)
+        key = (proto, k1, k2) if k1 <= k2 else (proto, k2, k1)
+        fl = self.flows.get(key)
+        if fl is None:
+            if len(self.flow_list) >= self.MAX_FLOWS:
+                self.flows_dropped += 1
+                return None, 0
+            fl = PcapFlow(len(self.flow_list) + 1, proto, ip_src, sp, ip_dst, dp, t)
+            self.flows[key] = fl
+            self.flow_list.append(fl)
+        return fl, 0 if (ip_src == fl.a and sp == fl.pa) else 1
+
+    # -- un pacchetto -------------------------------------------------------------------------------
+    def feed(self, ts, link, data, olen):
+        if self.t0 is None:
+            self.t0 = ts
+        self.t1 = ts
+        self.pkts += 1
+        self.bytes += olen or len(data)
+        self.links[link] += 1
+        pk = dissect(link, data)
+        if pk.get("unsupported"):
+            self.unsup[pk["proto"]] += 1
+        if pk.get("malformed") or pk["proto"].endswith("-trunc"):
+            self.malformed += 1
+        src, dst, proto = pk.get("src"), pk.get("dst"), pk["proto"]
+        rel = ts - self.t0
+        app_label = None
+        if src is not None:
+            for ip in (src, dst):
+                t = self.talk.get(ip)
+                if t is None:
+                    if len(self.talk) < 200_000:
+                        self.talk[ip] = t = [0, 0]
+                    else:
+                        continue
+                t[0] += 1
+                t[1] += pk["len"]
+            sm = pk.get("smac")
+            if sm and len(self.macs) < 50_000:
+                self.macs.setdefault(src, Counter())[sm] += 1
+        if proto == "ARP" and "arp" in pk:
+            self._arp(pk, rel)
+        elif src is not None and proto not in ("IPv4-frag", "IPv6-frag"):
+            fl, d = self._flow(pk, ts, src, dst)
+            if fl is not None:
+                fl.t1 = ts
+                fl.pk[d] += 1
+                fl.by[d] += pk["len"]
+                pl = pk.get("payload") or b""
+                if proto == "TCP":
+                    self._tcp(pk, fl, d, rel, pl)
+                elif proto == "UDP":
+                    app_label = self._udp(pk, fl, d, rel, pl)
+                elif proto in ("ICMP", "ICMPv6"):
+                    self._icmp(pk, rel)
+                app_label = app_label or fl.app
+        label = app_label or proto
+        self.proto[label] += 1
+        if len(self.samples) < self.cap["packets"]:
+            self.samples.append((self.pkts, rel, proto, app_label, pk))
+
+    # -- ARP / ICMP -----------------------------------------------------------------------------------------
+    def _arp(self, pk, rel):
+        op, smac, sip, tmac, tip = pk["arp"]
+        key = (op, smac, sip, tip if op == 1 else tmac)
+        e = self.arp.get(key)
+        if e is None:
+            if len(self.arp) < 5000:
+                self.arp[key] = [1, rel, tip, tmac]
+        else:
+            e[0] += 1
+        if op == 2 and sip != "0.0.0.0":
+            s = self.arp_macs.setdefault(sip, set())
+            if len(s) < 5:
+                s.add(smac)
+
+    def _icmp(self, pk, rel):
+        t, c = pk["icmp"]
+        key = (pk["proto"], t, c, pk["src"], pk["dst"])
+        e = self.icmp.get(key)
+        if e is None:
+            if len(self.icmp) < 5000:
+                inner = None
+                pl = pk.get("payload") or b""
+                if pk["proto"] == "ICMP" and t in (3, 4, 5, 11, 12) and len(pl) >= 20 and pl[0] >> 4 == 4:
+                    ihl = (pl[0] & 15) * 4
+                    inner = [_ip4(pl[12:16]), _ip4(pl[16:20]), pl[9], None, None]
+                    if inner[2] in (6, 17) and len(pl) >= ihl + 4:
+                        inner[3], inner[4] = struct.unpack("!HH", pl[ihl:ihl + 4])
+                self.icmp[key] = [1, rel, inner]
+        else:
+            e[0] += 1
+        if pk["proto"] == "ICMP" and t == 3:
+            self._anom("ICMP destination unreachable", f"{pk['src']} -> {pk['dst']}")
+
+    # -- TCP ----------------------------------------------------------------------------------------------------
+    def _tcp(self, pk, fl, d, rel, pl):
+        flags = pk["flags"]
+        fl.fl[d] |= flags
+        if flags & 2:
+            if flags & 16:
+                fl.synack += 1
+            else:
+                fl.syn += 1
+        if flags & 1:
+            fl.fin += 1
+        if flags & 4:
+            fl.rst += 1
+        if pl:
+            fl.pay += 1
+            end = pk["seq"] + len(pl)
+            mx = fl.mx[d]
+            if mx is not None and ((mx - end) & 0xFFFFFFFF) < 0x80000000 and not (flags & 2):
+                fl.retr += 1                      # segmento gia' visto (ritrasmissione): non lo rileggo
+                return
+            fl.mx[d] = end
+            self._tcp_payload(pk, fl, d, rel, pl)
+
+    def _tcp_payload(self, pk, fl, d, rel, pl):
+        sport, dport = pk["sport"], pk["dport"]
+        if fl.tls is not None or looks_like_tls(pl):
+            tls = fl.tls if fl.tls is not None else {}
+            if parse_tls(pl, tls):
+                if fl.tls is None:
+                    fl.tls = tls
+                fl.app = "TLS"
+                if tls.get("sni") and not fl.host:
+                    fl.host = tls["sni"]
+                for a in tls.get("alerts", [])[-1:]:
+                    self._anom(f"TLS alert {a.split('(')[0]}", f"F{fl.id}")
+                return
+        h = parse_http(pl)
+        if h is not None:
+            fl.app = "HTTP"
+            hd = {k.lower(): v for k, v in h["hdrs"]}
+            if h["kind"] == "req" and hd.get("host") and not fl.host:
+                fl.host = hd["host"]
+            self.n_http += 1
+            if len(self.http) < 4 * self.cap["http"]:
+                self.http.append((rel, fl.id, d, h))
+            if h["kind"] == "rsp" and h["line"][1][:1] in ("4", "5"):
+                self._anom(f"HTTP {h['line'][1][0]}xx responses", f"F{fl.id} {h['line'][1]}")
+            return
+        if pl.startswith(b"SSH-") and not fl.app:
+            fl.app = "SSH"
+            self._other(rel, fl, d, "SSH", pl[:80].split(b"\r")[0].decode("latin-1"))
+            return
+        svc = TEXT_PORTS.get(sport) or TEXT_PORTS.get(dport)
+        if printable_ratio(pl) >= 0.85 and len(pl) >= 3 and (svc or fl.txt < 4):
+            if fl.txt < 8:
+                fl.txt += 1
+                fl.app = fl.app or svc
+                self._other(rel, fl, d, svc or "text", pl[:300].decode("latin-1"))
+            return
+        self._unknown(rel, fl, d, pl)
+
+    def _other(self, rel, fl, d, kind, text):
+        self.n_other += 1
+        if len(self.other) < 3 * self.cap["other"]:
+            self.other.append((rel, fl.id, d, kind, text))
+
+    def _unknown(self, rel, fl, d, pl):
+        if fl.prev >= 2 or not pl:
+            return
+        fl.prev += 1
+        self.n_preview += 1
+        if len(self.preview) < 3 * self.cap["previews"]:
+            self.preview.append((rel, fl.id, d, len(pl), entropy(pl), ascii_runs(pl), pl[:24].hex(" ")))
+
+    # -- UDP -------------------------------------------------------------------------------------------------------
+    def _udp(self, pk, fl, d, rel, pl):
+        sp, dp = pk["sport"], pk["dport"]
+        ports = {sp, dp}
+        if ports & {53, 5353, 5355} and pl:
+            r = parse_dns(pl)
+            if r is not None:
+                lab = "mDNS" if 5353 in ports else "LLMNR" if 5355 in ports else "DNS"
+                fl.app = lab
+                fl.n_dns += 1
+                self._dns(r, rel, fl.id)
+                return lab
+        if ports & {67, 68} and pl:
+            ev = parse_dhcp(pl)
+            if ev is not None:
+                fl.app = "DHCP"
+                if len(self.dhcp) < 3 * self.cap["other"]:
+                    self.dhcp.append((rel, ev))
+                return "DHCP"
+        if ports & {161, 162} and pl:
+            ev = parse_snmp(pl)
+            if ev is not None:
+                fl.app = "SNMP"
+                self._other(rel, fl, d, "SNMP", ev)
+                return "SNMP"
+        if 137 in ports and pl:
+            nb = parse_nbns(pl)
+            if nb is not None:
+                fl.app = "NBNS"
+                self._other(rel, fl, d, "NBNS", nb)
+                return "NBNS"
+        if 123 in ports and len(pl) >= 48:
+            fl.app = "NTP"
+            return "NTP"
+        if 443 in ports and len(pl) > 5 and pl[0] & 0x80 and int.from_bytes(pl[1:5], "big") != 0:
+            fl.app = "QUIC"
+            return "QUIC"
+        if pl:
+            svc = TEXT_PORTS.get(sp) or TEXT_PORTS.get(dp)
+            if svc and printable_ratio(pl) >= 0.85:
+                fl.app = fl.app or svc
+                if fl.txt < 8:
+                    fl.txt += 1
+                    self._other(rel, fl, d, svc, pl[:300].decode("latin-1"))
+                return svc
+            self._unknown(rel, fl, d, pl)
+        return None
+
+    def _dns(self, r, rel, fid):
+        qn = r["qd"][0] if r["qd"] else None
+        if qn is None:
+            return
+        key = (qn[0].lower(), qn[1])
+        e = self.dns.get(key)
+        if e is None:
+            if len(self.dns) >= 30000:
+                return
+            e = self.dns[key] = {"n": 0, "t": rel, "rc": Counter(), "ans": [], "fid": fid, "name": qn[0], "qt": qn[1]}
+        if r["qr"]:
+            e["rc"][r["rcode"]] += 1
+            for a in r["an"]:
+                if len(e["ans"]) < 6 and a[1:] not in [x[1:] for x in e["ans"]]:
+                    e["ans"].append(a)
+            if r["rcode"] in (2, 3, 5):
+                self._anom(f"DNS {DNS_RCODES.get(r['rcode'])} responses", qn[0])
+        else:
+            e["n"] += 1
+
+    # -- fine lettura: anomalie derivate dai flussi -----------------------------------------------------------------------
+    def finish(self):
+        syn_only, rst, retr, scan = 0, 0, 0, {}
+        for fl in self.flow_list:
+            if fl.proto == "TCP":
+                if fl.syn and not fl.synack and fl.pk[1] == 0:
+                    syn_only += 1
+                    s = scan.setdefault((fl.a, fl.b), set())
+                    if len(s) < 100000:
+                        s.add(fl.pb)
+                if fl.rst:
+                    rst += 1
+                retr += fl.retr
+        if syn_only:
+            self.anom["TCP flows with SYN and no reply"] = syn_only
+        if rst:
+            self.anom["TCP flows with RST"] = rst
+        if retr:
+            self.anom["TCP retransmitted segments"] = retr
+        for (a, b), ports in scan.items():
+            if len(ports) >= 20:
+                self.anom_ex.setdefault("possible port scan", []).append((a, b, len(ports)))
+                self.anom["possible port scan"] += 1
+        for ip, macs in self.arp_macs.items():
+            if len(macs) > 1:
+                self.anom["ARP: same IP answered by several MACs"] += 1
+                self.anom_ex.setdefault("ARP: same IP answered by several MACs", ip)
+        if self.malformed:
+            self.anom["malformed/truncated packets"] = self.malformed
+        for p, n in self.unsup.items():
+            self.anom[f"link type not decoded ({p}): use tshark"] = n
+# @module: pcap_report | PCAP: costruzione del report testuale con span tipizzati (Rep, render_report)
+
+
+# ---- report testuale con valori sensibili tipizzati ---------------------------------------------------------------
+_CAT_FLAG = {"ip": "ip", "ipv6": "ip", "mac": "mac", "host": "hosts", "user": "users", "secret": "auth",
+             "code": "urls"}
+SPECIAL_IGNORE = "\n".join((
+    "255.255.255.255", "0.0.0.0", "127.0.0.1", "::", "::1", "224.0.0.1", "224.0.0.2", "224.0.0.22",
+    "224.0.0.251", "224.0.0.252", "239.255.255.250", "ff02::1", "ff02::2", "ff02::fb", "ff02::1:2",
+    "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "01:00:5e:00:00:fb", "01:00:5e:00:00:01", "33:33:00:00:00:fb",
+    "33:33:00:00:00:01", "33:33:00:00:00:02", "01:80:c2:00:00:00", "01:80:c2:00:00:0e"))
+
+
+class Rep:
+    """Costruisce un pezzo di report registrando dove stanno i valori sensibili (e di che tipo):
+    il motore li sostituisce in modo certo, senza doverli ri-riconoscere con le regex."""
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.parts, self.n = [], 0
+        self.spans, self.prot = [], []
+
+    def t(self, *ss):
+        for s in ss:
+            self.parts.append(s)
+            self.n += len(s)
+        return self
+
+    def nl(self):
+        return self.t("\n")
+
+    def v(self, cat, value, flag=None):
+        value = str(value)
+        if not value:
+            return self
+        lo = self.n
+        self.t(value)
+        hi = self.n
+        if cat == "ip" and ":" in value:
+            cat = "ipv6"
+        if cat in ("ip", "ipv6") and is_special_ip(value) or cat == "mac" and is_special_mac(value):
+            self.prot.append((lo, hi))
+        elif self.cfg.get(flag or _CAT_FLAG.get(cat, "")) and \
+                not (cat == "host" and self.cfg.get("keep_known") and is_safe_host(value)):
+            self.spans.append((lo, hi, cat))
+        return self
+
+    def keep(self, text):
+        """Testo strutturale che il motore non deve toccare (cifrari, tipi MIME...)."""
+        lo = self.n
+        self.t(text)
+        self.prot.append((lo, self.n))
+        return self
+
+    def ep(self, ip, port=None):
+        if ":" in ip:
+            self.t("[").v("ip", ip).t("]")
+        else:
+            self.v("ip", ip)
+        if port:
+            self.t(f":{port}")
+        return self
+
+    def marks(self, text, values, cat="host"):
+        """Scrive text e marca ogni occorrenza dei valori indicati (es. nomi trovati da tshark)."""
+        lo = self.n
+        self.t(text)
+        low = text.lower()
+        for val in {x for x in values if x and len(x) >= 3 and self.cfg.get(_CAT_FLAG.get(cat, ""))}:
+            i = low.find(val.lower())
+            while i != -1:
+                self.spans.append((lo + i, lo + i + len(val), cat))
+                i = low.find(val.lower(), i + len(val))
+        for rx, cat2, flag in ((_KV_SECRET, "secret", "auth"), (_KV_USER, "user", "users")):
+            if self.cfg.get(flag):
+                for m in rx.finditer(text):
+                    self.spans.append((lo + m.start(2), lo + m.end(2), cat2))
+        return self
+
+    def text(self):
+        return "".join(self.parts)
+
+
+def _hb(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024.0
+
+
+def _ts(t):
+    return f"@{t:.3f}s"
+
+
+def emit_url(rep, url):
+    m = re.match(r"^(\w+://)?([^/\s:?#]+)(:\d+)?(/[^\s]*)?$", url)
+    if not m:
+        return rep.t(url)
+    rep.t(m.group(1) or "")
+    if re.fullmatch(r"[\d.]+|[0-9a-fA-F:]+", m.group(2)) and "." in m.group(2) + ":":
+        rep.v("ip", m.group(2))
+    else:
+        rep.v("host", m.group(2))
+    rep.t(m.group(3) or "")
+    return emit_uri(rep, m.group(4) or "")
+
+
+def emit_uri(rep, uri):
+    path, q, query = uri.partition("?")
+    for i, seg in enumerate(path.split("/")):
+        if i:
+            rep.t("/")
+        if re.fullmatch(r"\d{5,}|[0-9a-fA-F]{12,}|[0-9a-fA-F-]{32,40}", seg):
+            rep.v("code", seg)
+        else:
+            rep.t(seg)
+    if q:
+        rep.t("?")
+        for j, kv in enumerate(query.split("&")):
+            if j:
+                rep.t("&")
+            k, eq, val = kv.partition("=")
+            rep.t(k + eq)
+            if val:
+                rep.v("code", val)
+    return rep
+
+
+_KV_SECRET = re.compile(r"(?i)((?:[\w.-]*(?:pass|pwd|secret|token|apikey|api_key|auth|session|cred|bearer)[\w.-]*)"
+                        r"\s*[=:]\s*)([^&\s;|,\"']+)")
+_KV_USER = re.compile(r"(?i)((?:user(?:name)?|login|uid|account|utente|e?mail)\s*[=:]\s*)([^&\s;|,\"']+)")
+_PROTECT_HDR = {"server", "content-type", "content-length", "transfer-encoding", "x-powered-by", "content-disposition"}
+
+
+def emit_text(rep, text, form=False):
+    """Testo libero (corpo HTTP, payload leggibili): i valori di password/token/utente sono marcati con
+    certezza; in un form (a=b&c=d) anche tutti gli altri valori."""
+    spans = []
+    for rx, cat in ((_KV_SECRET, "secret"), (_KV_USER, "user")):
+        for m in rx.finditer(text):
+            spans.append((m.start(2), m.end(2), cat))
+    if form:
+        for m in re.finditer(r"([^&=\s]+)=([^&\s]*)", text):
+            if m.group(2):
+                spans.append((m.start(2), m.end(2), "code"))
+    spans.sort()
+    pos = 0
+    for a, b, cat in spans:
+        if a < pos:
+            continue
+        rep.t(text[pos:a]).v(cat, text[a:b])
+        pos = b
+    return rep.t(text[pos:])
+
+
+_SECRET_HDR = re.compile(r"cookie|token|key|secret|auth|session|password|passwd|credential|signature", re.I)
+
+
+def _short(s, n):
+    s = s.replace("\r", "").replace("\n", " ⏎ ")
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _link_names(links):
+    names = {1: "Ethernet", 113: "Linux-cooked", 276: "Linux-cooked-v2", 101: "raw-IP", 228: "raw-IPv4",
+             229: "raw-IPv6", 0: "loopback", 108: "loopback", 105: "802.11", 127: "802.11-radiotap"}
+    return ", ".join(names.get(k, f"link{k}") for k in links)
+
+
+def _cap_note(rep, shown, total, what):
+    if total > shown:
+        rep.t(f"… {total - shown} more {what} not shown (increase the detail level to see more)\n")
+
+
+def render_report(an, cfg, path, ts=None):
+    """Elenco di Rep (una per sezione). ts: risultati di tshark (opzionale)."""
+    cap = an.cap
+    secs = []
+    # ---- summary
+    r = Rep(cfg)
+    r.t("# PCAP REPORT (anonymized, for analysis)\n")
+    r.t("# Legend: F<n> = flow id (see FLOWS) · times = seconds since first packet · '>' = initiator to responder, "
+        "'<' = reverse · sizes in bytes\n")
+    ext = os.path.splitext(path)[1] or "(no extension)"
+    try:
+        size = _hb(os.path.getsize(path))
+    except OSError:
+        size = "?"
+    dur = (an.t1 - an.t0) if an.t0 is not None else 0.0
+    r.t(f"capture: {ext}, {size}, link: {_link_names(an.links) or '-'}\n")
+    r.t(f"packets: {an.pkts:,} ({_hb(an.bytes)} on wire) | duration: {dur:.3f}s")
+    if cfg.get("time") == "absolute" and an.t0:
+        st = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(an.t0))
+        r.t(f" | start: {st} UTC")
+    r.nl()
+    ntcp = sum(1 for f in an.flow_list if f.proto == "TCP")
+    nudp = sum(1 for f in an.flow_list if f.proto == "UDP")
+    r.t(f"flows: {len(an.flow_list):,} (TCP {ntcp:,}, UDP {nudp:,}, other {len(an.flow_list) - ntcp - nudp:,})")
+    if an.flows_dropped:
+        r.t(f" — {an.flows_dropped:,} further packets belong to untracked flows (limit reached)")
+    r.nl()
+    if an.proto:
+        tot = max(1, sum(an.proto.values()))
+        r.t("protocols: " + ", ".join(f"{k} {v:,} ({100 * v / tot:.1f}%)" for k, v in an.proto.most_common(14)) + "\n")
+    if an.talk:
+        top = sorted(an.talk.items(), key=lambda kv: -kv[1][1])[:cap["talkers"]]
+        r.t("top talkers (packets/bytes): ")
+        for i, (ip, (p, b)) in enumerate(top):
+            r.t(", " if i else "").v("ip", ip).t(f" {p:,}/{_hb(b)}")
+        r.nl()
+    secs.append(r)
+
+    # ---- flows
+    if an.flow_list:
+        fl = an.flow_list
+        r = Rep(cfg)
+        shown = fl if len(fl) <= cap["flows"] else sorted(sorted(fl, key=lambda f: -(f.by[0] + f.by[1]))[:cap["flows"]],
+                                                          key=lambda f: f.id)
+        r.t(f"\n== FLOWS ({len(shown)} of {len(fl)}" + ("" if len(shown) == len(fl) else ", largest by bytes") + ") ==\n")
+        r.t("id proto initiator > responder | pkts(fwd/rev) bytes(fwd/rev) | start duration | state | app/info\n")
+        for f in shown:
+            r.t(f"F{f.id} {f.proto} ").ep(f.a, f.pa or None).t(" > ").ep(f.b, f.pb or None)
+            r.t(f" | {f.pk[0]}/{f.pk[1]} {_hb(f.by[0])}/{_hb(f.by[1])} | {_ts(f.t0 - an.t0)} {f.t1 - f.t0:.3f}s | ")
+            if f.proto == "TCP":
+                st = ("reset" if f.rst else "closed" if f.syn and f.synack and f.fin else
+                      "established" if f.syn and f.synack else "syn-no-reply" if f.syn else "midstream")
+                r.t(st)
+            else:
+                r.t("-")
+            r.t(" | ")
+            guess = PORT_NAMES.get(f.pb) or PORT_NAMES.get(f.pa)
+            r.t(f.app or (f"{guess}?" if guess else "-"))
+            if f.tls:
+                t = f.tls
+                r.t(f" tls={t.get('ver') or t.get('chver') or '?'}")
+            if f.host:
+                r.t(" host=").v("host", f.host)
+            if f.retr:
+                r.t(f" retransmissions={f.retr}")
+            r.nl()
+        secs.append(r)
+
+    # ---- inventario degli host (solo livelli dettagliati)
+    if cfg["detail"] in ("full", "max") and an.flow_list:
+        inv = {}
+        for f in an.flow_list:
+            for ip, port, role in ((f.a, f.pa, "client"), (f.b, f.pb, "server")):
+                e = inv.setdefault(ip, {"cli": Counter(), "srv": Counter(), "peers": set()})
+                if role == "server" and port:
+                    e["srv"][(f.proto, port)] += 1
+                else:
+                    e["cli"][f.proto] += 1
+            inv[f.a]["peers"].add(f.b)
+            inv[f.b]["peers"].add(f.a)
+        r = Rep(cfg)
+        lim = cap["talkers"] * 3
+        order = sorted(inv, key=lambda ip: -an.talk.get(ip, (0, 0))[1])[:lim]
+        r.t(f"\n== HOSTS ({len(order)} of {len(inv)}) ==\n")
+        r.t("ip | mac(s) seen as source | served ports (proto/port:flows) | client flows | peers | pkts/bytes\n")
+        for ip in order:
+            e = inv[ip]
+            r.v("ip", ip).t(" | ")
+            macs = an.macs.get(ip)
+            for i, (m, _n) in enumerate((macs or Counter()).most_common(3)):
+                r.t("," if i else "").v("mac", m)
+            if not macs:
+                r.t("-")
+            r.t(" | ")
+            sv = e["srv"].most_common(8)
+            r.t(", ".join(f"{pr}/{po}{'(' + PORT_NAMES[po] + ')' if po in PORT_NAMES else ''}:{n}"
+                          for (pr, po), n in sv) or "-")
+            r.t(f" | {sum(e['cli'].values())} | {len(e['peers'])} | ")
+            p_, b_ = an.talk.get(ip, (0, 0))
+            r.t(f"{p_:,}/{_hb(b_)}").nl()
+        secs.append(r)
+
+    # ---- DNS
+    if an.dns:
+        r = Rep(cfg)
+        items = sorted(an.dns.values(), key=lambda e: e["t"])
+        r.t(f"\n== DNS ({min(len(items), cap['dns'])} of {len(items)} distinct queries) ==\n")
+        for e in items[:cap["dns"]]:
+            r.t(f"D {_ts(e['t'])} F{e['fid']} x{max(e['n'], 1)} {DNS_TYPES.get(e['qt'], e['qt'])} ")
+            ip = arpa_to_ip(e["name"])
+            (r.v("ip", ip) if ip else r.v("host", e["name"]))
+            r.t(" -> ")
+            if e["ans"]:
+                for i, (_n, rt, kind, val) in enumerate(e["ans"]):
+                    r.t(" | " if i else "")
+                    if rt not in (1, 28):
+                        r.t(f"{DNS_TYPES.get(rt, rt)} ")
+                    if kind in ("ip", "host"):
+                        r.v(kind, val)
+                    else:
+                        r.t(_short(val, 80))
+            else:
+                r.t("(no answer)")
+            if e["rc"]:
+                bad = [DNS_RCODES.get(k, str(k)) for k in e["rc"] if k != 0]
+                if bad:
+                    r.t(" [" + ",".join(bad) + "]")
+            else:
+                r.t(" [no response seen]")
+            r.nl()
+        _cap_note(r, cap["dns"], len(items), "DNS queries")
+        secs.append(r)
+
+    # ---- HTTP
+    if an.http:
+        r = Rep(cfg)
+        ev = an.http[:cap["http"]]
+        r.t(f"\n== HTTP ({len(ev)} of {an.n_http} messages) ==\n")
+        for rel, fid, d, h in ev:
+            hd = {k.lower(): v for k, v in h["hdrs"]}
+            a, b, c = h["line"]
+            if h["kind"] == "req":
+                r.t(f"H {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {a} ")
+                if hd.get("host"):
+                    r.v("host", hd["host"])
+                if b.startswith("http"):
+                    emit_url(r, b)
+                else:
+                    emit_uri(r, b)
+                r.t(f" {c}\n")
+            else:
+                r.t(f"H {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {a} {b} {c}".rstrip() + "\n")
+            shown = 0
+            for k, v in h["hdrs"]:
+                kl = k.lower()
+                if cfg["detail"] != "max" and kl in ("host", "accept", "accept-encoding", "accept-language", "connection", "cache-control",
+                          "date", "etag", "last-modified", "vary", "keep-alive", "content-encoding", "age"):
+                    continue
+                if kl == "user-agent" and not cfg.get("show_ua"):
+                    continue
+                shown += 1
+                if shown > (60 if cfg["detail"] == "max" else 14):
+                    break
+                r.t(f"    {k}: ")
+                if kl in ("referer", "origin", "location", "content-location"):
+                    emit_url(r, v)
+                elif kl in ("x-forwarded-for", "x-real-ip", "forwarded", "via"):
+                    for j, part in enumerate(re.split(r"(\s*,\s*)", v)):
+                        if part.strip() and re.fullmatch(r"[\d.]+|[0-9a-fA-F:]+", part.strip()):
+                            r.v("ip", part.strip())
+                        else:
+                            r.t(part)
+                elif kl in ("authorization", "proxy-authorization"):
+                    sch, _, cred = v.partition(" ")
+                    r.t(sch + " ").v("secret", cred)
+                elif kl in ("cookie", "set-cookie"):
+                    for j, part in enumerate(v.split(";")):
+                        nm, eq, val = part.partition("=")
+                        r.t((";" if j else "") + nm + eq)
+                        if val and (j == 0 or nm.strip().lower() not in ("path", "domain", "expires", "max-age",
+                                                                          "samesite", "secure", "httponly")):
+                            r.v("secret", val)
+                        else:
+                            r.t(val)
+                elif _SECRET_HDR.search(k):
+                    r.v("secret", v)
+                elif kl in _PROTECT_HDR:
+                    r.keep(_short(v, 200))
+                else:
+                    r.t(_short(v, 200))
+                r.nl()
+            body = h["body"]
+            if body and printable_ratio(body) >= 0.85:
+                r.t("    body: \"")
+                blen = 1500 if cfg["detail"] == "max" else 240
+                emit_text(r, _short(body[:blen].decode("latin-1"), blen - 40),
+                          form="x-www-form-urlencoded" in hd.get("content-type", ""))
+                r.t("\"\n")
+            elif body:
+                r.t(f"    body: {len(body)} bytes (binary)\n")
+        _cap_note(r, len(ev), an.n_http, "HTTP messages")
+        secs.append(r)
+
+    # ---- TLS
+    tl = [f for f in an.flow_list if f.tls]
+    if tl:
+        r = Rep(cfg)
+        r.t(f"\n== TLS ({min(len(tl), cap['tls'])} of {len(tl)} flows) ==\n")
+        for f in tl[:cap["tls"]]:
+            t = f.tls
+            r.t(f"T F{f.id} {_ts(f.t0 - an.t0)}")
+            if t.get("chver"):
+                r.t(f" client_hello={t['chver']}")
+            if t.get("ver"):
+                r.t(f" negotiated={t['ver']}")
+            if t.get("sni"):
+                r.t(" sni=").v("host", t["sni"])
+            if t.get("alpn"):
+                r.t(" alpn=" + ",".join(t["alpn"]))
+            if t.get("ciphers"):
+                r.t(f" ciphers_offered={t['ciphers']}")
+            if t.get("cipher"):
+                r.t(" cipher=").keep(t["cipher"])
+            if t.get("cn"):
+                r.t(" cert_cn=")
+                for i, cn in enumerate(t["cn"]):
+                    r.t("," if i else "").v("host", cn)
+            if t.get("san"):
+                r.t(" san=")
+                for i, s in enumerate(t["san"][:6]):
+                    r.t("," if i else "").v("host", s)
+            if t.get("alerts"):
+                r.t(" alerts=" + ",".join(t["alerts"][:4]))
+            if t.get("appdata"):
+                r.t(f" appdata_records={t['appdata']}")
+            elif not t.get("cipher") and not t.get("sni"):
+                r.t(" (partial/encrypted)")
+            r.nl()
+        _cap_note(r, cap["tls"], len(tl), "TLS flows")
+        secs.append(r)
+
+    # ---- altri protocolli (DHCP, ARP, ICMP, SNMP, testo...)
+    r = Rep(cfg)
+    n0 = len(r.parts)
+    if an.dhcp:
+        r.t(f"\n== DHCP ({min(len(an.dhcp), cap['other'])} of {len(an.dhcp)}) ==\n")
+        for rel, e in an.dhcp[:cap["other"]]:
+            r.t(f"DHCP {_ts(rel)} {e.get('type', e['op'])} client=").v("mac", e["mac"])
+            for key, label, cat in (("ciaddr", "ciaddr", "ip"), ("yiaddr", "offered", "ip"), ("req_ip", "requested", "ip"),
+                                    ("server", "server", "ip"), ("router", "router", "ip"),
+                                    ("hostname", "hostname", "user"), ("domain", "domain", "host")):
+                val = e.get(key)
+                if val and val != "0.0.0.0":
+                    r.t(f" {label}=").v(cat, val)
+            if e.get("dns"):
+                r.t(" dns=")
+                for i, ip in enumerate(e["dns"]):
+                    r.t("," if i else "").v("ip", ip)
+            if e.get("vendor"):
+                r.t(" vendor=" + _short(e["vendor"], 60))
+            if e.get("lease"):
+                r.t(f" lease={e['lease']}s")
+            r.nl()
+    if an.arp:
+        items = sorted(an.arp.items(), key=lambda kv: kv[1][1])[:cap["other"]]
+        r.t(f"\n== ARP ({len(items)} of {len(an.arp)} distinct) ==\n")
+        for (op, smac, sip, _x), (n, rel, tip, tmac) in items:
+            r.t(f"ARP {_ts(rel)} x{n} ")
+            if op == 1:
+                r.t("who-has ").v("ip", tip).t(" tell ").v("ip", sip).t(" (").v("mac", smac).t(")")
+            else:
+                r.v("ip", sip).t(" is-at ").v("mac", smac)
+            r.nl()
+    if an.icmp:
+        items = sorted(an.icmp.items(), key=lambda kv: kv[1][1])[:cap["other"]]
+        r.t(f"\n== ICMP ({len(items)} of {len(an.icmp)} distinct) ==\n")
+        for (proto, t, c, s, d), (n, rel, inner) in items:
+            r.t(f"{proto} {_ts(rel)} x{n} ").v("ip", s).t(" > ").v("ip", d).t(f" {icmp_name(proto, t, c)}")
+            if inner:
+                r.t(" original=").ep(inner[0], inner[3]).t(" > ").ep(inner[1], inner[4]).t(
+                    f" proto={IP_PROTOS.get(inner[2], inner[2])}")
+            r.nl()
+    if an.other:
+        ev = an.other[:cap["other"]]
+        r.t(f"\n== OTHER APPLICATION DATA ({len(ev)} of {an.n_other}) ==\n")
+        for rel, fid, d, kind, data in ev:
+            r.t(f"X {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {kind}: ")
+            if kind == "SNMP":
+                r.t(f"{data['ver']} {data['pdu']} community=").v("secret", data["community"])
+            elif kind == "NBNS":
+                r.t("name=").v("user", data[0]).t(f" <{data[1]:02x}>")
+            else:
+                lines = [ln for ln in data.replace("\r", "").split("\n") if ln.strip()][:4]
+                for i, ln in enumerate(lines):
+                    ln = ln[:200]
+                    r.t(" ⏎ " if i else "")
+                    for rx, _g in _TEXT_SECRETS:
+                        m = rx.match(ln)
+                        if m:
+                            cat = _g[1]
+                            r.t(ln[:m.start(2)]).v(cat, m.group(2)).t(ln[m.end(2):])
+                            break
+                    else:
+                        emit_text(r, ln)
+            r.nl()
+        _cap_note(r, len(ev), an.n_other, "events")
+    if len(r.parts) > n0:
+        secs.append(r)
+
+    # ---- contenuti sconosciuti
+    if an.preview:
+        r = Rep(cfg)
+        ev = an.preview[:cap["previews"]]
+        r.t(f"\n== UNRECOGNIZED PAYLOADS ({len(ev)} of {an.n_preview}) ==\n")
+        for rel, fid, d, n, ent, runs, hx in ev:
+            r.t(f"U {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {n}B entropy={ent:.1f}")
+            if ent > 7.2:
+                r.t(" (likely encrypted/compressed)")
+            if cfg.get("unknown") == "ascii" and runs:
+                r.t(" text=\"")
+                emit_text(r, _short(" | ".join(runs), 160))
+                r.t("\"")
+            if cfg.get("hex"):
+                r.t(" hex=" + hx)
+            r.nl()
+        _cap_note(r, len(ev), an.n_preview, "payloads")
+        secs.append(r)
+
+    # ---- anomalie
+    if an.anom:
+        r = Rep(cfg)
+        r.t("\n== NOTABLE EVENTS / ANOMALIES ==\n")
+        for k, n in an.anom.most_common():
+            r.t(f"! {k}: {n}")
+            ex = an.anom_ex.get(k)
+            if k == "possible port scan" and ex:
+                for a, b, np in ex[:5]:
+                    r.t(" ").v("ip", a).t(" -> ").v("ip", b).t(f" ({np} ports)")
+            elif ex and k.startswith("DNS"):
+                r.t(" e.g. ").v("host", ex)
+            elif ex and k.startswith("ARP"):
+                r.t(" e.g. ").v("ip", ex)
+            elif ex and k.startswith("ICMP"):
+                r.t(" e.g. " + ex)
+            elif ex:
+                r.t(f" e.g. {ex}")
+            r.nl()
+        secs.append(r)
+
+    # ---- pacchetti
+    if ts and ts.get("lines"):
+        r = Rep(cfg)
+        lines = ts["lines"]
+        r.t(f"\n== PACKETS (tshark: first packets, first 3 of each protocol, anomalies; {len(lines)} of "
+            f"{ts.get('seen', len(lines))}) ==\n")
+        for no, t, proto, s, d, ln, info, names in lines:
+            r.t(f"P{no} @{t}s {proto} {s} > {d} len={ln} | ")
+            r.marks(_short(info, 300), names)
+            r.nl()
+        secs.append(r)
+    elif an.samples:
+        r = Rep(cfg)
+        r.t(f"\n== FIRST PACKETS ({len(an.samples)}) ==\n")
+        for no, rel, proto, app, pk in an.samples:
+            r.t(f"P{no} {_ts(rel)} {proto}{'/' + app if app and app != proto else ''} ")
+            if pk.get("src"):
+                r.ep(pk["src"], pk.get("sport")).t(" > ").ep(pk["dst"], pk.get("dport"))
+            elif pk.get("smac") or pk.get("dmac"):
+                r.v("mac", pk.get("smac", "?")).t(" > ").v("mac", pk.get("dmac", "?"))
+            if pk.get("flags") is not None:
+                r.t(f" [{tcp_flags_text(pk['flags'])}] seq={pk.get('seq')}")
+                if cfg["detail"] in ("full", "max"):
+                    r.t(f" ack={pk.get('ack')} win={pk.get('win')}")
+            if cfg["detail"] in ("full", "max") and pk.get("ttl") is not None:
+                r.t(f" ttl={pk['ttl']}")
+            if cfg["detail"] == "max" and pk.get("payload"):
+                r.t(f" payload={len(pk['payload'])}B")
+            r.t(f" len={pk['len']}")
+            if pk.get("vlan") is not None:
+                r.t(f" vlan={pk['vlan']}")
+            r.nl()
+        secs.append(r)
+    if ts:
+        for key, title in (("phs", "PROTOCOL HIERARCHY (tshark)"), ("expert", "EXPERT INFO (tshark)")):
+            txt = (ts.get(key) or "").strip()
+            if txt:
+                r = Rep(cfg)
+                r.t(f"\n== {title} ==\n" + "\n".join(txt.splitlines()[:cap["tshark"]]) + "\n")
+                secs.append(r)
+    return secs
+# @module: pcap_tshark | PCAP: integrazione opzionale con tshark (Wireshark)
+
+
+# ---- tshark (opzionale) ------------------------------------------------------------------------------------------
+def find_tshark(custom=""):
+    cands = [custom] if custom else []
+    w = shutil.which("tshark")
+    if w:
+        cands.append(w)
+    cands += [r"C:\Program Files\Wireshark\tshark.exe", r"C:\Program Files (x86)\Wireshark\tshark.exe",
+              "/Applications/Wireshark.app/Contents/MacOS/tshark", "/usr/bin/tshark", "/usr/local/bin/tshark"]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def _tshark_cmd(exe, path, *args):
+    return [exe, "-r", path, "-n"] + list(args)
+
+
+def _popen(cmd):
+    kw = {}
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+
+
+def _tshark_text(exe, path, args, cancel, timeout=600):
+    """Esegue tshark e restituisce lo stdout (testo); rispetta l'annullamento."""
+    p = _popen(_tshark_cmd(exe, path, *args))
+    t0 = time.time()
+    while True:
+        try:
+            out, err = p.communicate(timeout=0.5)
+            return out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            if (cancel is not None and cancel.is_set()) or time.time() - t0 > timeout:
+                p.kill()
+                p.communicate()
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                return "", "timeout"
+
+
+def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
+    """Righe dei pacchetti scelte con le colonne di Wireshark (Protocol/Info di QUALSIASI dissettore),
+    gerarchia dei protocolli e informazioni 'expert'. Restituisce un dict per render_report."""
+    cap = PCAP_DETAIL[cfg.get("detail", "normal")]
+    res = {"lines": [], "seen": 0, "phs": "", "expert": ""}
+    fields = ["frame.number", "frame.time_relative", "_ws.col.Protocol", "_ws.col.Source",
+              "_ws.col.Destination", "frame.len", "_ws.col.Info", "dns.qry.name", "http.host",
+              "tls.handshake.extensions_server_name"]
+    cmd = _tshark_cmd(exe, path, "-T", "fields", "-E", "separator=/t", "-E", "occurrence=f")
+    for f in fields:
+        cmd += ["-e", f]
+    p = _popen(cmd)
+    first, per_proto, anom_n, sel = cap["tshark"], Counter(), 0, []
+    seen = 0
+    try:
+        for raw in p.stdout:
+            if cancel is not None and cancel.is_set():
+                p.kill()
+                raise Cancelled()
+            parts = raw.decode("utf-8", "replace").rstrip("\r\n").split("\t")
+            if len(parts) < 7:
+                continue
+            parts += [""] * (10 - len(parts))
+            seen += 1
+            no, t, proto, s, d, ln, info = parts[:7]
+            names = [x for x in parts[7:10] if x]
+            per_proto[proto] += 1
+            low = info.lower()
+            is_anom = any(k in low for k in ("retransmission", "[rst", "malformed", "unreachable", "error",
+                                             "refused", "nxdomain", "fail", "reset", "alert"))
+            take = seen <= first // 2 or per_proto[proto] <= 3
+            if not take and is_anom and anom_n < first // 3:
+                take, anom_n = True, anom_n + 1
+            if take and len(sel) < first * 2:
+                sel.append((no, t, proto, s, d, ln, info, names))
+            if progress and (seen & 0x3FF) == 0 and total:
+                progress(min(0.9, seen / total))
+        p.wait(timeout=30)
+        err = p.stderr.read().decode("utf-8", "replace").strip()
+    except Cancelled:
+        raise
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err = str(e)
+    res["lines"], res["seen"] = sel, seen
+    if not sel and notes is not None:
+        notes.append("tshark non ha restituito pacchetti" + (f": {err.splitlines()[0][:160]}" if err else "."))
+    try:
+        res["phs"], _ = _tshark_text(exe, path, ["-q", "-z", "io,phs"], cancel)
+        res["expert"], _ = _tshark_text(exe, path, ["-q", "-z", "expert"], cancel)
+    except OSError:
+        pass
+    return res
+# @module: pcap_run | PCAP: orchestrazione (lettura, cache, rendering + anonimizzazione del report)
+
+
+# ---- orchestrazione ---------------------------------------------------------------------------------------------------
+PcapResult = namedtuple("PcapResult", "text counts notes opts analyzer original items")
+
+
+def pcap_analyze(path, cfg, cancel=None, progress=None):
+    an = PcapAnalyzer(cfg)
+    try:
+        size = max(1, os.path.getsize(path))
+    except OSError as e:
+        raise PcapError(str(e))
+    for i, (ts, link, data, olen, pos) in enumerate(iter_pcap(path)):
+        an.feed(ts, link, data, olen)
+        if (i & 0x7FF) == 0:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if progress:
+                progress(min(1.0, pos / size))
+    an.finish()
+    if progress:
+        progress(1.0)
+    return an
+
+
+def pcap_engine_opts(cfg, profile_opts):
+    """Opzioni del motore per il testo del report: regole del profilo + scelte della scheda «Regole»;
+    i campi tecnici (IP, MAC, host, credenziali) li decidono le spunte PCAP."""
+    o = dict(DEFAULT_OPTS)
+    o.update({k: v for k, v in profile_opts.items() if k in DEFAULT_OPTS and isinstance(v, bool)})
+    o["placeholders"] = bool(profile_opts.get("placeholders"))
+    o["num"] = profile_opts.get("num")
+    o.update(pcap_rules(cfg, profile_opts))
+    o.update(mac=cfg["mac"], ip=cfg["ip"], ip_mask=cfg["ip"], hosts=cfg["hosts"], keep_known_hosts=cfg["keep_known"],
+             secrets=cfg["auth"], kv=cfg["auth"], urlcred=cfg["auth"], entropy=cfg["auth"])
+    return o
+
+
+PcapLoaded = namedtuple("PcapLoaded", "an ts notes key")
+
+
+def pcap_key(path, cfg, tshark):
+    """Cosa, della lettura del file, dipende dalle impostazioni: cambiandole serve rileggere il pcap;
+    per tutte le altre spunte basta rigenerare il report dai dati gia' letti."""
+    try:
+        st = os.stat(path)
+        sig = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
+    return (os.path.abspath(path), sig, cfg["detail"], use_ts)
+
+
+def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
+    """Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola."""
+    cfg = sanitize_pcap(cfg)
+    notes = []
+    prog = progress or (lambda f: None)
+    use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
+    if cfg["engine"] == "tshark" and not tshark:
+        notes.append("tshark non trovato: uso il lettore interno.")
+    an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * (0.55 if use_ts else 0.85)))
+    ts = None
+    if use_ts:
+        ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog(0.55 + f * 0.35), notes)
+    return PcapLoaded(an, ts, notes, pcap_key(path, cfg, tshark))
+
+
+def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", cancel=None, progress=None):
+    """Dati gia' letti -> report originale + anonimizzato (veloce). Le sostituzioni hanno posizioni
+    riferite ai due testi interi, per l'evidenziazione."""
+    cfg = sanitize_pcap(cfg)
+    an, ts, notes = loaded.an, loaded.ts, list(loaded.notes)
+    prog = progress or (lambda f: None)
+    secs = render_report(an, cfg, path, ts)
+    opts = pcap_engine_opts(cfg, profile_opts)
+    ign = (ignore + "\n" if ignore else "") + SPECIAL_IGNORE
+    out, counts, orig, items = [], Counter(), [], []
+    o_in = o_out = 0
+    for i, rep in enumerate(secs):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        txt = rep.text()
+        orig.append(txt)
+        res = engine.run(txt, opts, custom, ign, force=rep.spans, protect=rep.prot, light=len(txt) > LIGHT_TEXT)
+        out.append(res.text)
+        counts.update(it.cat for it in res.items)
+        items.extend(it._replace(start=it.start + o_in, end=it.end + o_in,
+                                 out_start=it.out_start + o_out, out_end=it.out_end + o_out)
+                     for it in res.items)
+        o_in += len(txt)
+        o_out += len(res.text)
+        prog(0.9 + 0.1 * (i + 1) / len(secs))
+    text, original = "".join(out), "".join(orig)
+    if not text.endswith("\n"):
+        text += "\n"
+    if not original.endswith("\n"):
+        original += "\n"
+    items.sort(key=lambda it: it.start)
+    return PcapResult(text, counts, notes, opts, an, original, items)
+
+
+def pcap_to_text(engine, path, cfg, profile_opts, custom="", ignore="", cancel=None, progress=None, tshark=None):
+    """Pcap/pcapng -> report testuale gia' anonimizzato (mappatura condivisa con il resto del programma)."""
+    cfg = sanitize_pcap(cfg)
+    prog = progress or (lambda f: None)
+    loaded = pcap_load(path, cfg, cancel, lambda f: prog(f * 0.9), tshark)
+    return pcap_render(engine, loaded, path, cfg, profile_opts, custom, ignore, cancel, prog)
+# @module: config
 
 
 def make_profile(enabled=None, num=None, custom="", ignore=""):
     """enabled=None -> spunte di default; altrimenti sono attive solo le chiavi elencate."""
     options = dict(DEFAULT_OPTS) if enabled is None else {k: (k in enabled) for k in DEFAULT_OPTS}
     return {"options": options, "number_options": {**DEFAULT_NUM, **(num or {})},
-            "custom_terms": custom, "ignore_values": ignore}
+            "custom_terms": custom, "ignore_values": ignore, "pcap": dict(PCAP_DEFAULTS)}
 
 
 # Profili di esempio creati solo al primo avvio (si possono modificare o eliminare)
@@ -2165,6 +4013,7 @@ def sanitize_profile(d):
     for k in ("custom_terms", "ignore_values"):
         if isinstance(d.get(k), str):
             prof[k] = d[k]
+    prof["pcap"] = sanitize_pcap(d.get("pcap"))
     return prof
 
 
@@ -2195,6 +4044,8 @@ def normalize_config(d):
             cfg[k] = d[k]
     if isinstance(d.get("geometry"), str):
         cfg["geometry"] = d["geometry"]
+    if isinstance(d.get("tshark_path"), str):
+        cfg["tshark_path"] = d["tshark_path"][:500]
     return cfg
 
 
@@ -2232,6 +4083,7 @@ def load_config(path=None):
 # Interfaccia grafica
 # ----------------------------------------------------------------------------
 if tk is not None:
+    # @module: gui_theme | GUI: tema, stile ttk, barra a gradiente
     import tkinter.font as tkfont
 
     def apply_theme(root):
@@ -2342,6 +4194,7 @@ if tk is not None:
                 cv.create_rectangle(x, 0, x + step, height, fill=col, outline=col)
         cv.bind("<Configure>", draw)
         return cv
+    # @module: gui_review | GUI: finestra di revisione prima/dopo per file grandi (ReviewWindow)
 
 
     class ReviewWindow(tk.Toplevel):
@@ -2668,6 +4521,7 @@ if tk is not None:
             self.status.config(text=f"Trovato alla riga {line + 1:,} "
                                     f"({'originale' if side == 'in' else 'anonimizzato'})" +
                                     ("  — ricominciato dall'inizio" if wrapped else ""))
+    # @module: gui_dialogs | GUI: dialoghi di verifica finale e di import elenchi
 
 
     class VerifyDialog(tk.Toplevel):
@@ -2872,6 +4726,543 @@ if tk is not None:
                 return
             self.result = {"terms": t, "mode": self.mode.get()}
             self.destroy()
+    # @module: gui_pcap | GUI: finestra PCAP (originale/anonimizzato affiancati, profilo, regole, liste)
+
+
+    class PcapWindow(tk.Toplevel):
+        """Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato."""
+        def __init__(self, app):
+            super().__init__(app)
+            self.app = app
+            self.title("PCAP → testo anonimizzato per l'AI")
+            self.geometry("1180x760")
+            self.configure(bg=THEME["bg"])
+            self.path = None
+            self.result = None
+            self.loaded = None          # pcap gia' letto (cache): cambiare le spunte non lo rilegge
+            self.starts = [[0], [0]]
+            self._after = None
+            self._loading = False
+            self.prof_name = app.active
+            self.vars, self.rule_vars = {}, {}
+            pc = self._pcfg()
+            gradient_strip(self, 4).pack(fill="x")
+            bar = ttk.Frame(self, padding=(10, 8))
+            bar.pack(fill="x")
+            ttk.Button(bar, text="📂 Apri pcap/pcapng…", style="Accent.TButton", command=self.open_pcap).pack(side="left")
+            ttk.Button(bar, text="↻ Rigenera", command=lambda: self.regenerate()).pack(side="left", padx=6)
+            ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
+            ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
+            ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
+            self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
+            self.file_lbl.pack(side="left", padx=10)
+            body = ttk.PanedWindow(self, orient="horizontal")
+            body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+            left = ttk.Frame(body, width=360)
+            body.add(left, weight=0)
+            pf = ttk.LabelFrame(left, text="Profilo di regole", padding=6)
+            pf.pack(fill="x", pady=(0, 6))
+            self.prof_var = tk.StringVar(value=self.prof_name)
+            self.prof_box = ttk.Combobox(pf, state="readonly", textvariable=self.prof_var, values=list(app.profiles))
+            self.prof_box.pack(fill="x")
+            self.prof_box.bind("<<ComboboxSelected>>", lambda e: self._on_profile())
+            ttk.Label(pf, style="Muted.TLabel", wraplength=330, justify="left", text=(
+                "Regole, parole e impostazioni PCAP di questo profilo. Non cambia il profilo della finestra "
+                "principale.")).pack(anchor="w")
+            nb = ttk.Notebook(left)
+            nb.pack(fill="both", expand=True)
+            tab1, tab_r, tab2, tab3 = (ttk.Frame(nb, padding=4) for _ in range(4))
+            nb.add(tab1, text="Campi")
+            nb.add(tab_r, text="Regole")
+            nb.add(tab2, text="Parole")
+            nb.add(tab3, text="tshark")
+            lf = ttk.LabelFrame(tab1, text="Cosa anonimizzare", padding=8)
+            lf.pack(fill="x")
+            for k, lab in PCAP_FIELD_LABELS:
+                v = tk.BooleanVar(value=pc[k])
+                v.trace_add("write", lambda *_: self._push())
+                self.vars[k] = v
+                ttk.Checkbutton(lf, text=lab, variable=v).pack(anchor="w")
+            self._build_rules(tab_r, pc)
+            of = ttk.LabelFrame(tab1, text="Report", padding=8)
+            of.pack(fill="x", pady=6)
+            self.combos = {}
+            for k, lab in (("engine", "Motore"), ("detail", "Livello di dettaglio"),
+                           ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti")):
+                ttk.Label(of, text=lab).pack(anchor="w")
+                v = tk.StringVar(value=dict(PCAP_CHOICES[k])[pc[k]])
+                cb = ttk.Combobox(of, state="readonly", textvariable=v, width=34,
+                                  values=[x[1] for x in PCAP_CHOICES[k]])
+                cb.pack(fill="x", pady=(0, 4))
+                cb.bind("<<ComboboxSelected>>", lambda e: self._push())
+                self.combos[k] = v
+            self._build_lists(tab2)
+            tf = ttk.LabelFrame(tab3, text="tshark (Wireshark)", padding=8)
+            tf.pack(fill="x")
+            self.ts_var = tk.StringVar(value=app.tshark_path)
+            ttk.Entry(tf, textvariable=self.ts_var).pack(fill="x")
+            r = ttk.Frame(tf)
+            r.pack(fill="x", pady=3)
+            ttk.Button(r, text="Sfoglia…", command=self.browse_ts).pack(side="left")
+            ttk.Button(r, text="Rileva", command=self.detect_ts).pack(side="left", padx=4)
+            self.ts_lbl = ttk.Label(tf, text="", style="Muted.TLabel", wraplength=320, justify="left")
+            self.ts_lbl.pack(anchor="w")
+            self.ts_var.trace_add("write", lambda *_: self._ts_changed())
+            self._ts_changed()
+            ttk.Label(tab3, style="Muted.TLabel", wraplength=340, justify="left", text=(
+                "Il pcap non viene modificato né riscritto: si ottiene un report testuale (riepilogo, flussi, DNS, "
+                "HTTP, TLS, altri protocolli, anteprime, anomalie, pacchetti) con dati falsi coerenti con il resto "
+                "del programma. La mappatura e' condivisa: «Salva sessione» nella finestra principale permette "
+                "di ripristinare le risposte dell'AI.")).pack(anchor="w", pady=6)
+            right = ttk.Frame(body)
+            body.add(right, weight=1)
+            ys = ttk.Scrollbar(right, command=self._yview)
+            ys.pack(side="right", fill="y")
+            panes = ttk.PanedWindow(right, orient="horizontal")
+            panes.pack(fill="both", expand=True)
+            self.texts = []
+            for title in ("ORIGINALE (non inviare all'AI)", "ANONIMIZZATO (da inviare)"):
+                fr = ttk.Frame(panes)
+                panes.add(fr, weight=1)
+                ttk.Label(fr, text=title, style="Muted.TLabel").pack(anchor="w")
+                t = tk.Text(fr, wrap="none", undo=False, font=app._mono(), bg=THEME["card"],
+                            fg=THEME["fg"], relief="flat", borderwidth=0, width=40)
+                xs = ttk.Scrollbar(fr, orient="horizontal", command=t.xview)
+                t.configure(xscrollcommand=xs.set, yscrollcommand=lambda a, b, ys=ys: ys.set(a, b))
+                xs.pack(side="bottom", fill="x")
+                t.pack(fill="both", expand=True)
+                for g, c in GROUP_COLOR.items():
+                    t.tag_configure(g, background=c, foreground="black")
+                t.tag_configure("focus", background="#ffd54f", foreground="black", underline=True,
+                                relief="solid", borderwidth=2)
+                t.bind("<MouseWheel>", self._wheel)
+                t.bind("<Button-4>", self._wheel)
+                t.bind("<Button-5>", self._wheel)
+                t.bind("<ButtonRelease-1>", lambda e, i=len(self.texts): self._click(i))
+                for ev in (("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",)):
+                    t.bind(ev, lambda e, i=len(self.texts): self._popup(i, e))
+                self.texts.append(t)
+            self.orig, self.out = self.texts
+            self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(fill="x", padx=10, pady=4)
+
+        # -- profilo scelto in questa finestra
+        def _prof_data(self):
+            """Impostazioni del profilo scelto (per quello attivo: i valori correnti dei widget)."""
+            app = self.app
+            if self.prof_name == app.active:
+                return app.current_settings()
+            return sanitize_profile(app.profiles.get(self.prof_name))
+
+        def _pcfg(self):
+            return sanitize_pcap(self._prof_data().get("pcap"))
+
+        def _store(self, key, value):
+            """Scrive una chiave del profilo scelto e salva la configurazione."""
+            app = self.app
+            prof = app.profiles.get(self.prof_name)
+            if prof is None:
+                return
+            prof[key] = value
+            if self.prof_name == app.active and key == "pcap":
+                app.pcap_cfg = dict(value)
+            app._write_config()
+            app._update_dirty_label()
+
+        def _params(self):
+            d = self._prof_data()
+            opts = dict(d["options"])
+            opts["num"] = dict(d["number_options"])
+            return opts, d["custom_terms"], d["ignore_values"], not self.app.persist.get()
+
+        def _on_profile(self):
+            name = self.prof_var.get()
+            if name in self.app.profiles and name != self.prof_name:
+                self.prof_name = name
+                self._load_profile()
+
+        def refresh_profiles(self):
+            self.prof_box.configure(values=list(self.app.profiles))
+            if self.prof_name not in self.app.profiles:
+                self.prof_name = self.app.active
+                self.prof_var.set(self.prof_name)
+                self._load_profile()
+
+        def _load_profile(self):
+            """Porta nei widget le impostazioni del profilo scelto (spunte, regole, liste)."""
+            pc = self._pcfg()
+            self._loading = True
+            try:
+                for k, v in self.vars.items():
+                    v.set(pc[k])
+                for k, v in self.combos.items():
+                    v.set(dict(PCAP_CHOICES[k])[pc[k]])
+                dflt = pcap_rules({}, self._prof_data()["options"])
+                eff = pcap_rules(pc, self._prof_data()["options"])
+                for k, v in self.rule_vars.items():
+                    v.set(eff.get(k, dflt.get(k, False)))
+                d = self._prof_data()
+                for kind, key in (("custom", "custom_terms"), ("ignore", "ignore_values")):
+                    t = self.list_w[kind]
+                    t.delete("1.0", "end")
+                    t.insert("1.0", d[key])
+            finally:
+                self._loading = False
+            self._schedule()
+
+        def _build_rules(self, parent, pc):
+            ttk.Label(parent, style="Muted.TLabel", wraplength=330, justify="left", text=(
+                "Le altre regole di rilevamento del testo (nomi, email, SQL, IBAN…): possono comparire nei "
+                "contenuti dei pacchetti. Quelle in rosso di default sono spente perché rovinerebbero la "
+                "struttura (numeri, orari, codici).")).pack(anchor="w")
+            wrap = ttk.Frame(parent)
+            wrap.pack(fill="both", expand=True, pady=4)
+            cv = tk.Canvas(wrap, highlightthickness=0, bd=0, bg=THEME["bg"], width=320)
+            sb = ttk.Scrollbar(wrap, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            cv.pack(side="left", fill="both", expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            eff = pcap_rules(pc, self._prof_data()["options"])
+            for k, lab, _dv in OPTIONS:
+                if k in PCAP_COVERED:
+                    continue
+                v = tk.BooleanVar(value=eff[k])
+                v.trace_add("write", lambda *_: self._push())
+                self.rule_vars[k] = v
+                ttk.Checkbutton(inner, text=lab + ("  ⚠" if k in PCAP_RISKY else ""), variable=v).pack(anchor="w")
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
+                                                     else 1, "units"))
+
+        # -- liste «sempre / mai» del profilo scelto
+        def _build_lists(self, parent):
+            app = self.app
+            self.list_w = {}
+            d = self._prof_data()
+            for kind, key, title, hint in (
+                    ("custom", "custom_terms", "Parole da sostituire SEMPRE",
+                     "una per riga · «word:», «name:», «regex:» come nella finestra principale"),
+                    ("ignore", "ignore_values", "Valori da NON toccare MAI",
+                     "uno per riga (es. un host o un IP di test)")):
+                lf = ttk.LabelFrame(parent, text=title, padding=6)
+                lf.pack(fill="both", expand=True, pady=(0, 6))
+                ttk.Label(lf, text=hint, style="Muted.TLabel", wraplength=320, justify="left").pack(anchor="w")
+                t = tk.Text(lf, height=7, width=34, font=app._mono(), wrap="none")
+                t.insert("1.0", d[key])
+                t.pack(fill="both", expand=True)
+                t.bind("<KeyRelease>", lambda e, k=kind: self._list_edited(k))
+                self.list_w[kind] = t
+            ttk.Label(parent, style="Muted.TLabel", wraplength=330, justify="left", text=(
+                "Liste del profilo scelto qui sopra. Tasto destro su un dato evidenziato nei pannelli per "
+                "aggiungerlo.")).pack(anchor="w")
+            self.bind("<FocusIn>", lambda e: self._focus_sync(e), add="+")
+
+        def _focus_sync(self, e):
+            if e.widget is self:
+                self.refresh_profiles()
+
+        def _set_list(self, kind, txt):
+            app = self.app
+            if self.prof_name == app.active:
+                w = app.ignore if kind == "ignore" else app.custom
+                if w.get("1.0", "end-1c") != txt:
+                    w.delete("1.0", "end")
+                    w.insert("1.0", txt)
+                app._commit_lists()
+            else:
+                self._store("ignore_values" if kind == "ignore" else "custom_terms", txt)
+
+        def _list_edited(self, kind):
+            txt = self.list_w[kind].get("1.0", "end-1c")
+            cur = self._prof_data()["ignore_values" if kind == "ignore" else "custom_terms"]
+            if txt != cur:
+                self._set_list(kind, txt)
+                self._schedule()
+
+        def _schedule(self):
+            if self.loaded is not None:
+                if self._after is not None:
+                    self.after_cancel(self._after)
+                self._after = self.after(600, self._auto)
+
+        # -- due pannelli sincronizzati
+        def _yview(self, *a):
+            for t in self.texts:
+                t.yview(*a)
+
+        def _wheel(self, e):
+            d = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+            self._yview("scroll", 3 * d, "units")
+            return "break"
+
+        def _word_at(self, i, e):
+            """Valore ORIGINALE sotto il cursore (dal pannello sinistro o da quello anonimizzato)."""
+            res = self.result
+            t = self.texts[i]
+            ln, col = (int(x) for x in t.index(f"@{e.x},{e.y}").split("."))
+            off = self.starts[i][min(ln, len(self.starts[i])) - 1] + col
+            if res is None or not res.items:
+                return None
+            if i == 0:
+                k = bisect.bisect_right(self.ins, off) - 1
+                it = res.items[k] if k >= 0 else None
+                ok = it is not None and it.start <= off < max(it.end, it.start + 1)
+            else:
+                k = bisect.bisect_right(self.outs, off) - 1
+                it = res.items[self.by_out[k]] if k >= 0 else None
+                ok = it is not None and it.out_start <= off < max(it.out_end, it.out_start + 1)
+            return it.orig if ok else None
+
+        def _popup(self, i, e):
+            val = self._word_at(i, e)
+            m = tk.Menu(self, tearoff=0)
+            short = (val if val and len(val) <= 40 else (val[:37] + "…" if val else None))
+            for kind, lab in (("ignore", "🛡 Non sostituire mai"), ("custom", "➕ Sostituisci sempre")):
+                m.add_command(label=f"{lab} «{short}»" if short else lab + " questo",
+                              state="normal" if val else "disabled",
+                              command=lambda k=kind, v=val: self._add(k, v))
+            try:
+                m.tk_popup(e.x_root, e.y_root)
+            finally:
+                m.grab_release()
+            return "break"
+
+        def _add(self, kind, val):
+            vals = [v.strip() for v in [val] if v and v.strip() and "\n" not in v]
+            if not vals:
+                return
+            key = "ignore_values" if kind == "ignore" else "custom_terms"
+            lines = vals if kind == "ignore" else format_terms(vals, "word")
+            txt, added, _dup = merge_lines(self._prof_data()[key], lines)
+            if added:
+                self._set_list(kind, txt)
+                t = self.list_w[kind]
+                t.delete("1.0", "end")
+                t.insert("1.0", txt)
+                self._schedule()
+            self.status.set((f"Aggiunto a «{'Non toccare mai' if kind == 'ignore' else 'Sostituisci sempre'}» "
+                             f"del profilo «{self.prof_name}»") if added else "Gia' presente nella lista")
+
+        def _click(self, i):
+            """Clic su una riga: evidenzia la riga corrispondente nell'altro pannello."""
+            src, dst = self.texts[i], self.texts[1 - i]
+            try:
+                ln, col = (int(x) for x in src.index("insert").split("."))
+            except tk.TclError:
+                return
+            res = self.result
+            if res is not None and res.items:
+                off = self.starts[i][min(ln, len(self.starts[i])) - 1] + col
+                if i == 0:
+                    k = bisect.bisect_right(self.ins, off) - 1
+                    it = res.items[k] if k >= 0 else None
+                    hit = it is not None and it.start <= off < max(it.end, it.start + 1)
+                else:
+                    k = bisect.bisect_right(self.outs, off) - 1
+                    it = res.items[self.by_out[k]] if k >= 0 else None
+                    hit = it is not None and it.out_start <= off < max(it.out_end, it.out_start + 1)
+                if hit:
+                    a = self.app
+                    for t in self.texts:
+                        t.tag_remove("focus", "1.0", "end")
+                    p0 = a._tk_index(self.starts[0], it.start), a._tk_index(self.starts[0], it.end)
+                    p1 = a._tk_index(self.starts[1], it.out_start), a._tk_index(self.starts[1], it.out_end)
+                    self.orig.tag_add("focus", *p0)
+                    self.out.tag_add("focus", *p1)
+                    self.orig.see(p0[0])
+                    self.out.see(p1[0])
+                    return
+            for t in self.texts:
+                t.tag_remove("focus", "1.0", "end")
+            for t in self.texts:
+                t.tag_add("focus", f"{ln}.0", f"{ln}.end")
+            dst.see(f"{ln}.0")
+
+        # -- impostazioni
+        def _cfg(self):
+            c = {k: v.get() for k, v in self.vars.items()}
+            for k, v in self.combos.items():
+                for val, lab in PCAP_CHOICES[k]:
+                    if lab == v.get():
+                        c[k] = val
+            dflt = pcap_rules({}, self._prof_data()["options"])
+            c["rules"] = {k: v.get() for k, v in self.rule_vars.items() if v.get() != dflt.get(k)}
+            return sanitize_pcap(c)
+
+        def _push(self):
+            if self._loading:
+                return
+            self._store("pcap", self._cfg())
+            if self.loaded is not None:          # ricalcolo dal testo gia' letto, senza toccare il file
+                if self._after is not None:
+                    self.after_cancel(self._after)
+                self._after = self.after(250, self._auto)
+
+        def _auto(self):
+            self._after = None
+            if self.app.busy:
+                self._after = self.after(400, self._auto)
+                return
+            if self._small():
+                self.regenerate()
+            else:
+                self.status.set("Impostazioni cambiate: premi «Rigenera» (file grande).")
+
+        def _small(self):
+            return self.loaded is not None and self.loaded.an.pkts <= PCAP_AUTO_PKTS
+
+        def _ts_changed(self):
+            self.app.tshark_path = self.ts_var.get().strip()
+            exe = find_tshark(self.app.tshark_path)
+            self.ts_lbl.configure(text=(f"Trovato: {exe}" if exe else
+                                        "Non trovato: uso il lettore interno (funziona lo stesso, con meno dettagli)."))
+
+        def browse_ts(self):
+            p = filedialog.askopenfilename(title="Percorso di tshark", parent=self)
+            if p:
+                self.ts_var.set(p)
+
+        def detect_ts(self):
+            self.ts_var.set("")
+            self._ts_changed()
+
+        # -- azioni
+        def open_pcap(self):
+            p = filedialog.askopenfilename(
+                parent=self, title="Apri cattura",
+                filetypes=[("Catture", "*.pcap *.pcapng *.cap"), ("Tutti i file", "*.*")])
+            if p:
+                self.path = p
+                self.file_lbl.configure(text=os.path.basename(p))
+                self.regenerate()
+
+        def regenerate(self, reload=False):
+            app = self.app
+            if not self.path:
+                self.open_pcap()
+                return
+            if app.busy:
+                self.status.set("Un'altra elaborazione e' in corso.")
+                return
+            cfg, path = self._cfg(), self.path
+            opts, custom, ignore, reset = self._params()
+            exe = find_tshark(app.tshark_path)
+            engine = app.engine
+            cached = (not reload and self.loaded is not None and self.loaded.key == pcap_key(path, cfg, exe))
+            if reset and not cached:
+                engine.reset()
+            if cached and self._small():          # pcap medio-piccolo: rigenero subito dal testo letto
+                try:
+                    res = pcap_render(engine, self.loaded, path, cfg, opts, custom, ignore)
+                except Exception as e:
+                    self._done(None, e)
+                    return
+                self._done(res, None)
+                return
+
+            def func(progress, cancel):
+                loaded = self.loaded if cached else pcap_load(path, cfg, cancel, lambda f: progress(f * 0.9), exe)
+                return loaded, pcap_render(engine, loaded, path, cfg, opts, custom, ignore, cancel, progress)
+            app._run_task("Analizzo il pcap" if not cached else "Rigenero il report", func,
+                          self._done_task, determinate=True)
+
+        def _done_task(self, val, err):
+            if err is not None:
+                self._done(None, err)
+                return
+            self.loaded = val[0]
+            self._done(val[1], None)
+
+        def _done(self, res, err):
+            if err is not None:
+                if isinstance(err, Cancelled):
+                    self.status.set("Annullato.")
+                elif isinstance(err, PcapError):
+                    self.status.set(f"File non valido: {err}")
+                    messagebox.showerror("PCAP", str(err), parent=self)
+                else:
+                    self.status.set("Errore durante l'analisi.")
+                    messagebox.showerror("Errore", f"{type(err).__name__}: {err}", parent=self)
+                return
+            self.result = res
+            for t, body in ((self.orig, res.original), (self.out, res.text)):
+                t.delete("1.0", "end")
+                t.insert("1.0", body)
+            self._highlight(res)
+            self.app._refresh_map()
+            n = sum(res.counts.values())
+            self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti." +
+                            "".join("  · " + x for x in res.notes))
+
+        def _highlight(self, res):
+            app = self.app
+            self.starts = [app._line_starts(res.original), app._line_starts(res.text)]
+            self.ins = [it.start for it in res.items]
+            self.outs = sorted(it.out_start for it in res.items)
+            self.by_out = sorted(range(len(res.items)), key=lambda k: res.items[k].out_start)
+            for t in self.texts:
+                for g in GROUP_COLOR:
+                    t.tag_remove(g, "1.0", "end")
+                t.tag_remove("focus", "1.0", "end")
+            idx = ({}, {})
+            for it in res.items:
+                g = GROUP.get(it.cat, "code")
+                idx[0].setdefault(g, []).extend((app._tk_index(self.starts[0], it.start),
+                                                 app._tk_index(self.starts[0], it.end)))
+                idx[1].setdefault(g, []).extend((app._tk_index(self.starts[1], it.out_start),
+                                                 app._tk_index(self.starts[1], it.out_end)))
+            for t, d in zip(self.texts, idx):
+                for g, ix in d.items():
+                    t.tag_add(g, *ix)
+
+        def _text(self):
+            return self.out.get("1.0", "end-1c")
+
+        def copy(self):
+            t = self._text()
+            if t.strip():
+                self.clipboard_clear()
+                self.clipboard_append(t)
+                self.status.set("Report copiato negli appunti.")
+
+        def save(self):
+            t = self._text()
+            if not t.strip():
+                return
+            base = os.path.splitext(os.path.basename(self.path or "pcap"))[0]
+            p = filedialog.asksaveasfilename(parent=self, defaultextension=".txt",
+                                             initialfile=base + "_anonimizzato.txt",
+                                             filetypes=[("Testo", "*.txt"), ("Tutti i file", "*.*")])
+            if p:
+                try:
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write(t)
+                    self.status.set(f"Salvato: {p}")
+                except OSError as e:
+                    messagebox.showerror("Errore", str(e), parent=self)
+
+        def verify(self):
+            t = self._text()
+            if not t.strip() or self.result is None:
+                self.status.set("Niente da verificare.")
+                return
+            try:
+                fnd, trunc, notes = self.app.engine.verify(text_blocks(t), self.result.opts)
+            except Exception as e:
+                messagebox.showerror("Verifica", f"{type(e).__name__}: {e}", parent=self)
+                return
+            if not fnd:
+                self.status.set("✔ Verifica: nessun dato sospetto nel report.")
+                messagebox.showinfo("Verifica", "Nessun dato sospetto trovato nel report.", parent=self)
+                return
+            lines = [f"{f.kind}: [{f.cat}] {f.value}  (x{f.count}, riga {f.line + 1})" for f in fnd[:40]]
+            self.status.set(f"Verifica: {len(fnd)} elementi sospetti.")
+            messagebox.showwarning("Verifica", f"{len(fnd)}{'+' if trunc else ''} elementi sospetti:\n\n" +
+                                   "\n".join(lines), parent=self)
+    # @module: gui_app | GUI: finestra principale (classe App)
 
 
     class App(tk.Tk):
@@ -2881,6 +5272,9 @@ if tk is not None:
             self.geometry("1400x820")
             self.minsize(1000, 600)
             self.engine = Anonymizer()
+            self.pcap_cfg = dict(PCAP_DEFAULTS)
+            self.tshark_path = ""
+            self.pcap_win = None
             self.vars = {k: tk.BooleanVar(value=d) for k, _, d in OPTIONS}
             self.persist = tk.BooleanVar(value=True)
             self.restore_numbers = tk.BooleanVar(value=True)
@@ -2927,6 +5321,7 @@ if tk is not None:
             ttk.Button(bar, text="Salva…", command=self.save_out).pack(side="left")
             ttk.Button(bar, text="🔍 Revisione", command=self.open_review).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify_now).pack(side="left")
+            ttk.Button(bar, text="📡 PCAP…", command=self.open_pcap).pack(side="left", padx=6)
             ttk.Button(bar, text="Pulisci", command=self.clear).pack(side="left", padx=(0, 6))
             ttk.Checkbutton(bar, text="Stessa mappatura tra i prompt",
                             variable=self.persist).pack(side="right")
@@ -3323,7 +5718,8 @@ if tk is not None:
             return {"options": {k: bool(v.get()) for k, v in self.vars.items()},
                     "number_options": self.num_opts(),
                     "custom_terms": self.custom.get("1.0", "end-1c"),
-                    "ignore_values": self.ignore.get("1.0", "end-1c")}
+                    "ignore_values": self.ignore.get("1.0", "end-1c"),
+                    "pcap": dict(self.pcap_cfg)}
 
         def load_settings(self, prof):
             """Mette un profilo nei widget (spunte, numeri, liste)."""
@@ -3331,6 +5727,7 @@ if tk is not None:
             for k, v in prof["options"].items():
                 self.vars[k].set(v)
             self.apply_num_config(prof["number_options"])
+            self.pcap_cfg = dict(prof["pcap"])
             for widget, key in ((self.custom, "custom_terms"), (self.ignore, "ignore_values")):
                 widget.delete("1.0", "end")
                 widget.insert("1.0", prof[key])
@@ -3340,7 +5737,8 @@ if tk is not None:
                     "persist_mapping": self.persist.get(),
                     "restore_numbers": self.restore_numbers.get(),
                     "verify_before_copy": self.verify_on.get(),
-                    "autosave": self.autosave.get(), "geometry": self.geometry()}
+                    "autosave": self.autosave.get(), "geometry": self.geometry(),
+                    "tshark_path": self.tshark_path}
 
         def _write_config(self, quiet=True):
             try:
@@ -3354,6 +5752,7 @@ if tk is not None:
         def _init_profiles(self, cfg):
             cfg = cfg or default_config()
             self.profiles, self.active = cfg["profiles"], cfg["active_profile"]
+            self.tshark_path = cfg.get("tshark_path", "")
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
                              (self.verify_on, "verify_before_copy")):
@@ -3370,6 +5769,12 @@ if tk is not None:
             self._dirty_job = self.after(500, self._poll_dirty)
 
         def _refresh_profiles(self):
+            pw = getattr(self, "pcap_win", None)
+            if pw is not None:
+                try:
+                    pw.refresh_profiles()
+                except tk.TclError:
+                    self.pcap_win = None
             self.profile_box.configure(values=list(self.profiles))
             self.profile_var.set(self.active)
             self._update_dirty_label()
@@ -3896,6 +6301,17 @@ if tk is not None:
                                         + ("" if ctx else "\n\n(Revisione prima/dopo disponibile solo per file UTF-8.)"))
             self._run_task("Anonimizzo il file", func, finish, determinate=True)
 
+        def open_pcap(self):
+            w = self.pcap_win
+            if w is not None:
+                try:
+                    w.deiconify()
+                    w.lift()
+                    return
+                except tk.TclError:
+                    pass
+            self.pcap_win = PcapWindow(self)
+
         def open_review(self):
             ctx = self.review_ctx
             if not ctx:
@@ -4163,6 +6579,7 @@ if tk is not None:
 
         def copy_restored(self):
             self._clip(self.restored.get("1.0", "end-1c"), "Risposta ripristinata copiata.")
+# @module: app_main | Punto d'ingresso: riga di comando (--cli, --pcap) e avvio della GUI
 
 
 def main():
@@ -4170,6 +6587,43 @@ def main():
         cfg = load_config() or default_config()
         for n in cfg["profiles"]:
             print(("* " if n == cfg["active_profile"] else "  ") + n)
+        return
+    if "--pcap" in sys.argv:
+        # --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]
+        args = [a for a in sys.argv[1:] if a != "--pcap"]
+
+        def take(flag):
+            if flag in args:
+                k = args.index(flag)
+                v = args[k + 1] if k + 1 < len(args) else None
+                del args[k:k + 2]
+                return v
+        out_path, prof_name, eng = take("-o"), take("--profile"), take("--engine")
+        cfg = load_config() or default_config()
+        prof = get_profile(cfg, prof_name)
+        if prof is None or not args:
+            print("Uso: --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]",
+                  file=sys.stderr)
+            sys.exit(2)
+        pc = dict(prof["pcap"])
+        if eng:
+            pc["engine"] = eng
+        opts = dict(prof["options"])
+        opts["num"] = dict(prof["number_options"])
+        exe = find_tshark(cfg.get("tshark_path", ""))
+        try:
+            res = pcap_to_text(Anonymizer(), args[0], pc, opts, prof["custom_terms"], prof["ignore_values"],
+                               tshark=exe)
+        except PcapError as e:
+            print(f"File non valido: {e}", file=sys.stderr)
+            sys.exit(1)
+        for n in res.notes:
+            print(n, file=sys.stderr)
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(res.text)
+        else:
+            sys.stdout.buffer.write(res.text.encode("utf-8", "replace"))
         return
     if "--cli" in sys.argv:
         args = [a for a in sys.argv[1:] if a != "--cli"]

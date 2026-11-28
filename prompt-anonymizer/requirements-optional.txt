@@ -1,0 +1,3 @@
+# Il programma usa solo la libreria standard. Opzionale (migliora il riconoscimento dei nomi):
+# spacy
+# it_core_news_sm  ->  python -m spacy download it_core_news_sm

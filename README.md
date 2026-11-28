@@ -5,7 +5,9 @@ un'intelligenza artificiale, sostituendo i dati sensibili con **dati falsi coere
 l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il programma non usa la rete e usa solo
 la libreria standard di Python.
 
-![Anonimizzazione di un testo](docs/screenshot-testo.png)
+![Anonimizzazione di un testo]
+<img width="1783" height="917" alt="image" src="https://github.com/user-attachments/assets/92cda144-6fe9-439d-9ced-76925165c6b5" />
+
 
 ## Cosa fa
 

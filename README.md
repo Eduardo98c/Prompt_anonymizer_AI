@@ -6,7 +6,7 @@ l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il p
 la libreria standard di Python.
 
 ![Anonimizzazione di un testo](docs/Schermata_anonimizzatore_principale.png)
-!Mappatura testo originale e anonimizzato(docs/mappatura.png)
+![Mappatura testo originale e anonimizzato](docs/mappatura.png)
 
 
 

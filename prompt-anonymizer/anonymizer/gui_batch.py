@@ -13,7 +13,8 @@ import time
 from .batch import BATCH_SUMMARY, EtaMeter, batch_run, batch_scan, batch_summary_text, fmt_dur, fmt_size
 from .compat import filedialog, messagebox, tk, ttk
 from .config import sanitize_profile
-from .constants import THEME
+from .constants import DEFAULT_OPTS, OPTIONS, THEME
+from .pcap_defs import PCAP_CHOICES, PCAP_FIELD_LABELS, sanitize_pcap
 from .pcap_tshark import find_tshark
 from .textio import Cancelled
 if tk is not None:
@@ -26,11 +27,15 @@ if tk is not None:
             super().__init__(app)
             self.app = app
             self.title("Anonimizza una cartella")
-            self.geometry("1060x700")
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1100, sw - 60)}x{min(820, sh - 110)}+30+30")
+            self.minsize(800, 520)
             self.configure(bg=THEME["bg"])
             self.items, self.running, self.cancel_ev, self.q = [], False, None, None
             self.prof_name = app.active
             gradient_strip(self, 4).pack(fill="x")
+            bot = ttk.Frame(self, padding=(12, 8))
+            bot.pack(side="bottom", fill="x")        # impacchettata per prima: i pulsanti restano sempre visibili
             top = ttk.Frame(self, padding=(12, 10))
             top.pack(fill="x")
             top.columnconfigure(1, weight=1)
@@ -44,8 +49,23 @@ if tk is not None:
             de.grid(row=1, column=1, sticky="ew", padx=6, pady=2)
             de.bind("<KeyRelease>", lambda ev: (setattr(self, "auto_dst", False), self._rescan_later()))
             ttk.Button(top, text="Sfoglia…", command=self.pick_dst).grid(row=1, column=2)
-            op = ttk.LabelFrame(self, text="Opzioni", padding=8)
-            op.pack(fill="x", padx=12)
+            pr = ttk.Frame(self, padding=(12, 6, 12, 0))
+            pr.pack(fill="x")
+            ttk.Label(pr, text="Profilo di regole:").pack(side="left")
+            self.prof_var = tk.StringVar(value=self.prof_name)
+            self.prof_box = ttk.Combobox(pr, state="readonly", textvariable=self.prof_var, width=26,
+                                         values=list(app.profiles))
+            self.prof_box.pack(side="left", padx=6)
+            self.prof_box.bind("<<ComboboxSelected>>", lambda ev: self._on_profile())
+            ttk.Label(pr, style="Muted.TLabel", text="le modifiche si salvano subito nel profilo").pack(side="left", padx=6)
+            self._loading = False
+            nb = ttk.Notebook(self)
+            nb.pack(fill="x", padx=12, pady=(4, 0))
+            op, tab_r, tab_w, tab_p = (ttk.Frame(nb, padding=8) for _ in range(4))
+            nb.add(op, text="File e output")
+            nb.add(tab_r, text="Regole del profilo")
+            nb.add(tab_w, text="Parole")
+            nb.add(tab_p, text="PCAP")
             self.rec = tk.BooleanVar(value=True)
             self.pcap = tk.BooleanVar(value=True)
             self.over = tk.BooleanVar(value=False)
@@ -70,40 +90,45 @@ if tk is not None:
             e.pack(side="left", padx=6)
             e.bind("<KeyRelease>", lambda ev: self._rescan_later())
             ttk.Label(r2, text="es.  .txt .log .csv .sql", style="Muted.TLabel").pack(side="left")
-            ttk.Label(r2, text="   Profilo:").pack(side="left")
-            self.prof_var = tk.StringVar(value=self.prof_name)
-            self.prof_box = ttk.Combobox(r2, state="readonly", textvariable=self.prof_var, width=22,
-                                         values=list(app.profiles))
-            self.prof_box.pack(side="left", padx=6)
-            self.prof_box.bind("<<ComboboxSelected>>", lambda ev: setattr(self, "prof_name", self.prof_var.get()))
+            self._build_rules_tab(tab_r)
+            self._build_words_tab(tab_w)
+            self._build_pcap_tab(tab_p)
+            self._load_profile()
             self.scan_lbl = ttk.Label(self, text="Scegli la cartella da anonimizzare.", style="Muted.TLabel")
             self.scan_lbl.pack(anchor="w", padx=14, pady=(8, 2))
             mid = ttk.Frame(self)
             mid.pack(fill="both", expand=True, padx=12)
-            cols = ("tipo", "dim", "stato", "sost")
-            self.tree = ttk.Treeview(mid, columns=cols, show="tree headings", selectmode="browse")
+            cols = ("tipo", "dim", "stato", "sost", "cov")
+            self.tree = ttk.Treeview(mid, columns=cols, show="tree headings", selectmode="browse",
+                                     height=4)
             self.tree.heading("#0", text="File")
             for c, t, w in (("tipo", "Tipo", 70), ("dim", "Dimensione", 90), ("stato", "Stato", 230),
-                            ("sost", "Sostituzioni", 110)):
+                            ("sost", "Sostituzioni", 110), ("cov", "Copertura pcap", 190)):
                 self.tree.heading(c, text=t)
-                self.tree.column(c, width=w, anchor="w" if c in ("tipo", "stato") else "e", stretch=(c == "stato"))
+                self.tree.column(c, width=w, anchor="w" if c in ("tipo", "stato", "cov") else "e",
+                                 stretch=(c == "stato"))
             self.tree.column("#0", width=420, stretch=True)
             ys = ttk.Scrollbar(mid, command=self.tree.yview)
             self.tree.configure(yscrollcommand=ys.set)
             ys.pack(side="right", fill="y")
             self.tree.pack(fill="both", expand=True)
+            self.row_info = {}
+            self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_detail())
             self.tree.tag_configure("ok", foreground="#1b7f4b")
             self.tree.tag_configure("err", foreground="#c0392b")
             self.tree.tag_configure("skip", foreground="#7f8c9a")
             self.tree.tag_configure("run", background="#fff3c4")
-            bot = ttk.Frame(self, padding=(12, 8))
-            bot.pack(fill="x")
             self.prog = ttk.Progressbar(bot, mode="determinate", maximum=100)
             self.prog.pack(fill="x")
             self.info = tk.StringVar(value="")
             ttk.Label(bot, textvariable=self.info, anchor="w").pack(fill="x", pady=(4, 0))
             self.eta = tk.StringVar(value="")
             ttk.Label(bot, textvariable=self.eta, anchor="w", style="Muted.TLabel").pack(fill="x")
+            self.detail = tk.StringVar(value="Seleziona un file per vedere i dettagli (per i pcap: quanto del file "
+                                             "originale è nel report).")
+            dl = ttk.Label(bot, textvariable=self.detail, anchor="w", justify="left", wraplength=1000)
+            dl.pack(fill="x", pady=(4, 0))
+            bot.bind("<Configure>", lambda e: dl.configure(wraplength=max(300, e.width - 30)))
             btns = ttk.Frame(bot)
             btns.pack(fill="x", pady=(6, 0))
             self.go_btn = ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start)
@@ -116,6 +141,169 @@ if tk is not None:
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
+
+        # -- profilo: regole, parole e impostazioni PCAP modificabili da qui
+        def _pdata(self):
+            app = self.app
+            return app.current_settings() if self.prof_name == app.active else sanitize_profile(
+                app.profiles.get(self.prof_name))
+
+        def _store(self, key, value):
+            """Scrive una chiave nel profilo scelto (anche nei widget della finestra principale se e' attivo)."""
+            app = self.app
+            prof = app.profiles.get(self.prof_name)
+            if prof is None:
+                return
+            prof[key] = value
+            if self.prof_name == app.active:
+                if key == "options":
+                    for k, v in value.items():
+                        if k in app.vars and app.vars[k].get() != v:
+                            app.vars[k].set(v)
+                elif key == "pcap":
+                    app.pcap_cfg = dict(value)
+            app._write_config()
+            app._update_dirty_label()
+
+        def _on_profile(self):
+            name = self.prof_var.get()
+            if name in self.app.profiles and name != self.prof_name:
+                self.prof_name = name
+                self._load_profile()
+
+        def _build_rules_tab(self, parent):
+            ttk.Label(parent, style="Muted.TLabel", text="Regole di rilevamento per i file di testo del profilo "
+                      "(per le regole numeriche/date avanzate usa la finestra principale).").pack(anchor="w")
+            wrap = ttk.Frame(parent)
+            wrap.pack(fill="both", expand=True)
+            cv = tk.Canvas(wrap, highlightthickness=0, bd=0, bg=THEME["bg"], height=120)
+            sb = ttk.Scrollbar(wrap, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            cv.pack(side="left", fill="both", expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            self.opt_vars = {}
+            for i, (k, lab, _dv) in enumerate(OPTIONS):
+                v = tk.BooleanVar(value=False)
+                v.trace_add("write", lambda *_a, k=k: self._opt_changed(k))
+                self.opt_vars[k] = v
+                ttk.Checkbutton(inner, text=lab, variable=v).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16))
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
+                                                     else 1, "units"))
+
+        def _opt_changed(self, k):
+            if self._loading:
+                return
+            o = dict(self._pdata()["options"])
+            o[k] = self.opt_vars[k].get()
+            self._store("options", o)
+
+        def _build_words_tab(self, parent):
+            self.list_w = {}
+            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / regex:)"),
+                                                 ("ignore", "Valori da NON toccare MAI"))):
+                lf = ttk.LabelFrame(parent, text=title, padding=4)
+                lf.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
+                parent.columnconfigure(col, weight=1)
+                t = tk.Text(lf, height=4, width=30, font=self.app._mono(), wrap="none")
+                t.pack(fill="both", expand=True)
+                t.bind("<KeyRelease>", lambda e, k=kind: self._list_edited(k))
+                self.list_w[kind] = t
+
+        def _list_key(self, kind):
+            return "ignore_values" if kind == "ignore" else "custom_terms"
+
+        def _list_edited(self, kind):
+            if self._loading:
+                return
+            txt = self.list_w[kind].get("1.0", "end-1c")
+            if txt == self._pdata()[self._list_key(kind)]:
+                return
+            app = self.app
+            if self.prof_name == app.active:
+                w = app.ignore if kind == "ignore" else app.custom
+                w.delete("1.0", "end")
+                w.insert("1.0", txt)
+                app._commit_lists()
+            else:
+                self._store(self._list_key(kind), txt)
+
+        def _build_pcap_tab(self, parent):
+            self.pc_vars, self.pc_combos = {}, {}
+            wrap = ttk.Frame(parent)
+            wrap.pack(fill="both", expand=True)
+            cv = tk.Canvas(wrap, highlightthickness=0, bd=0, bg=THEME["bg"], height=110)
+            sb = ttk.Scrollbar(wrap, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            cv.pack(side="left", fill="both", expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
+                                                     else 1, "units"))
+            for i, (k, lab) in enumerate((("engine", "Motore"), ("detail", "Livello di dettaglio"),
+                                          ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti"))):
+                fr = ttk.Frame(inner)
+                fr.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16), pady=(0, 4))
+                ttk.Label(fr, text=lab).pack(anchor="w")
+                v = tk.StringVar()
+                cb = ttk.Combobox(fr, state="readonly", textvariable=v, width=34,
+                                  values=[x[1] for x in PCAP_CHOICES[k]])
+                cb.pack(anchor="w")
+                cb.bind("<<ComboboxSelected>>", lambda e: self._pcap_changed())
+                self.pc_combos[k] = v
+            for i, (k, lab) in enumerate(PCAP_FIELD_LABELS):
+                v = tk.BooleanVar(value=False)
+                v.trace_add("write", lambda *_a: self._pcap_changed())
+                self.pc_vars[k] = v
+                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=2 + i // 2, column=i % 2, sticky="w",
+                                                                         padx=(0, 16))
+            ttk.Button(inner, text="Regole e liste avanzate PCAP…", command=self._open_pcap_win).grid(
+                row=2 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
+            ttk.Label(inner, style="Muted.TLabel", wraplength=420, justify="left", text=(
+                "«Molto dettagliato» produce report molto lunghi. Dopo l'elaborazione la colonna «Copertura pcap» "
+                "dice quanto del file originale è nel report.")).grid(row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2,
+                                                                       column=0, columnspan=2, sticky="w")
+
+        def _open_pcap_win(self):
+            self.app.open_pcap()
+            w = self.app.pcap_win
+            if w is not None:
+                w.prof_var.set(self.prof_name)
+                w._on_profile()
+
+        def _pcap_changed(self):
+            if self._loading:
+                return
+            c = dict(self._pdata()["pcap"])
+            c.update({k: v.get() for k, v in self.pc_vars.items()})
+            for k, v in self.pc_combos.items():
+                for val, lab in PCAP_CHOICES[k]:
+                    if lab == v.get():
+                        c[k] = val
+            self._store("pcap", sanitize_pcap(c))
+
+        def _load_profile(self):
+            d = self._pdata()
+            pc = sanitize_pcap(d.get("pcap"))
+            self._loading = True
+            try:
+                for k, v in self.opt_vars.items():
+                    v.set(bool(d["options"].get(k, DEFAULT_OPTS.get(k, False))))
+                for kind, t in self.list_w.items():
+                    t.delete("1.0", "end")
+                    t.insert("1.0", d[self._list_key(kind)])
+                for k, v in self.pc_vars.items():
+                    v.set(pc[k])
+                for k, v in self.pc_combos.items():
+                    v.set(dict(PCAP_CHOICES[k])[pc[k]])
+            finally:
+                self._loading = False
 
         # -- scelta cartelle e scansione
         def pick_src(self):
@@ -140,6 +328,8 @@ if tk is not None:
                 if self.prof_name not in self.app.profiles:
                     self.prof_name = self.app.active
                     self.prof_var.set(self.prof_name)
+                if not self.running:
+                    self._load_profile()
 
         def _rescan_later(self):
             if self.running:
@@ -169,7 +359,7 @@ if tk is not None:
                 self.rows[i] = self.tree.insert("", "end", text=it.rel,
                                                 values=(kind, fmt_size(it.size),
                                                         "da saltare (binario)" if it.kind == "binary" else "in attesa",
-                                                        ""), tags=("skip",) if it.kind == "binary" else ())
+                                                        "", ""), tags=("skip",) if it.kind == "binary" else ())
             todo = [it for it in self.items if it.kind != "binary"]
             nb = len(self.items) - len(todo)
             tot = sum(it.size for it in todo)
@@ -180,9 +370,7 @@ if tk is not None:
 
         # -- esecuzione
         def _params(self):
-            app = self.app
-            d = app.current_settings() if self.prof_name == app.active else sanitize_profile(
-                app.profiles.get(self.prof_name))
+            d = self._pdata()
             opts = dict(d["options"])
             opts["num"] = dict(d["number_options"])
             return opts, d["custom_terms"], d["ignore_values"], d["pcap"]
@@ -224,6 +412,7 @@ if tk is not None:
             self.meter = EtaMeter(self.total)
             self.todo_idx = {id(it): k for k, it in enumerate(self.items)}
             self.results, self.skipped_bin = [], [it for it in self.items if it.kind == "binary"]
+            self.row_info.clear()
             ev, q, engine, items, over, ver = self.cancel_ev, self.q, app.engine, self.items, self.over.get(), self.ver.get()
 
             def work():
@@ -268,6 +457,9 @@ if tk is not None:
                         self.tree.item(self.rows[k], tags=({"ok": "ok", "errore": "err"}.get(status, "skip"),))
                         self.tree.set(self.rows[k], "stato", txt)
                         self.tree.set(self.rows[k], "sost", f"{n:,}" if status == "ok" else "")
+                        if inf.get("cov"):
+                            self.tree.set(self.rows[k], "cov", inf["cov"])
+                        self.row_info[self.rows[k]] = inf
                         self.results.append((self.cur, status, inf))
                     elif m[0] == "finished":
                         fin = m
@@ -283,6 +475,22 @@ if tk is not None:
                 self.after(150, self._poll)
                 return
             self._finish(fin[1], fin[2])
+
+        def _show_detail(self):
+            sel = self.tree.selection()
+            if not sel:
+                return
+            inf = self.row_info.get(sel[0])
+            if not inf:
+                self.detail.set("Nessun dettaglio ancora per questo file.")
+                return
+            if inf.get("cov_lines"):
+                pk, by, out = inf["cov_size"]
+                self.detail.set(f"Capture: {pk:,} pacchetti, {fmt_size(by)}  →  report {fmt_size(out)}.  Copertura: "
+                                + " · ".join(inf["cov_lines"]) + (f"  [{inf['note']}]" if inf.get("note") else ""))
+            else:
+                self.detail.set(f"{sum(inf['counts'].values()):,} sostituzioni" + (f"  [{inf['note']}]"
+                                                                                   if inf.get("note") else ""))
 
         def nfiles(self):
             return sum(1 for it in self.items if it.kind != "binary")

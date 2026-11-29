@@ -11,7 +11,8 @@ import re
 import time
 from collections import Counter, namedtuple
 from .constants import GROUP, GROUP_LABEL
-from .pcap_defs import PcapError, sanitize_pcap
+from .pcap_defs import sanitize_pcap
+from .pcap_report import coverage_lines, coverage_short
 from .pcap_run import pcap_to_text
 from .textio import Cancelled, open_text_source, text_blocks
 
@@ -156,6 +157,10 @@ def batch_run(engine, items, dst, opts, custom="", ignore="", reset=False, pcap_
                 with open(tmp, "w", encoding="utf-8", newline="\n") as out:
                     out.write(res.text)
                 info["counts"] = res.counts
+                info["cov"] = coverage_short(res.coverage)
+                info["cov_lines"] = [f"{lab}: {a:,} di {b:,} ({pc:.0f}%)" for lab, a, b, pc in
+                                     coverage_lines(res.coverage)]
+                info["cov_size"] = (res.analyzer.pkts, res.analyzer.bytes, len(res.text.encode("utf-8")))
                 if res.notes:
                     info["note"] = "; ".join(res.notes)
                 if verify:
@@ -167,7 +172,7 @@ def batch_run(engine, items, dst, opts, custom="", ignore="", reset=False, pcap_
             _rm(tmp)
             ev("end", i, "annullato", info)
             raise
-        except (OSError, PcapError, UnicodeError, ValueError) as e:
+        except Exception as e:                       # Cancelled e' gestito sopra: qui un file rotto non ferma il resto
             _rm(tmp)
             status, info["note"] = "errore", f"{type(e).__name__}: {e}"
         results.append((it, status, info))
@@ -194,7 +199,8 @@ def batch_summary_text(results, skipped_binary, elapsed, src, dst):
         tot.update(info["counts"])
         extra = f"  sospetti: {info['suspects']}" if info.get("suspects") else ""
         note = f"  [{info['note']}]" if info.get("note") else ""
-        L.append(f"{st:9} {it.rel}  ({fmt_size(it.size)}, {n} sostituzioni){extra}{note}")
+        cov = f"  copertura: {info['cov']}" if info.get("cov") else ""
+        L.append(f"{st:9} {it.rel}  ({fmt_size(it.size)}, {n} sostituzioni){extra}{cov}{note}")
     if skipped_binary:
         L += ["", "File binari non elaborati (copiali a mano solo se non contengono dati sensibili):"]
         L += [f"  {it.rel}" for it in skipped_binary]

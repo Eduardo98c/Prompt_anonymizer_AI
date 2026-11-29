@@ -33,7 +33,7 @@ TEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 587: "SMTP", 110: "POP3", 143
 
 
 def _ip4(b):
-    return socket.inet_ntoa(b)
+    return socket.inet_ntoa(bytes(b[:4]).ljust(4, b"\0"))      # tollera pacchetti troncati
 
 
 def _ip6(b):
@@ -169,7 +169,10 @@ def _dissect_l4(pk, proto, l4):
     elif proto in (1, 58) and len(l4) >= 4:
         pk.update(proto="ICMP" if proto == 1 else "ICMPv6", icmp=(l4[0], l4[1]), payload=l4[8:])
     else:
-        pk["proto"] = IP_PROTOS.get(proto, f"IP-{proto}")
+        name = IP_PROTOS.get(proto, f"IP-{proto}")
+        if proto in (1, 6, 17, 58):               # intestazione L4 troncata (snaplen) o incompleta: niente campi
+            name += "-trunc"
+        pk["proto"] = name
         pk["payload"] = l4
 
 

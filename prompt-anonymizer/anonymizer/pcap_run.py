@@ -15,7 +15,7 @@ from .pcap_tshark import run_tshark
 from .textio import Cancelled, LIGHT_TEXT
 
 # ---- orchestrazione ---------------------------------------------------------------------------------------------------
-PcapResult = namedtuple("PcapResult", "text counts notes opts analyzer original items")
+PcapResult = namedtuple("PcapResult", "text counts notes opts analyzer original items coverage")
 
 
 def pcap_analyze(path, cfg, cancel=None, progress=None):
@@ -24,13 +24,21 @@ def pcap_analyze(path, cfg, cancel=None, progress=None):
         size = max(1, os.path.getsize(path))
     except OSError as e:
         raise PcapError(str(e))
+    bad, first_err = 0, None
     for i, (ts, link, data, olen, pos) in enumerate(iter_pcap(path)):
-        an.feed(ts, link, data, olen)
+        try:
+            an.feed(ts, link, data, olen)
+        except Exception as e:                    # un pacchetto anomalo non deve far fallire tutto il file
+            bad += 1
+            first_err = first_err or f"{type(e).__name__}: {e}"
         if (i & 0x7FF) == 0:
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
             if progress:
                 progress(min(1.0, pos / size))
+    if bad:
+        an._anom("Packets that could not be decoded", f"{bad} skipped (first error: {first_err})")
+        an.anom["Packets that could not be decoded"] = bad
     an.finish()
     if progress:
         progress(1.0)
@@ -111,7 +119,7 @@ def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", c
     if not original.endswith("\n"):
         original += "\n"
     items.sort(key=lambda it: it.start)
-    return PcapResult(text, counts, notes, opts, an, original, items)
+    return PcapResult(text, counts, notes, opts, an, original, items, list(getattr(secs[0], "cov", [])))
 
 
 def pcap_to_text(engine, path, cfg, profile_opts, custom="", ignore="", cancel=None, progress=None, tshark=None):

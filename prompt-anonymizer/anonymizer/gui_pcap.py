@@ -7,10 +7,12 @@ Modifica il file unico e rigenera con:  python split_project.py"""
 import bisect
 import os
 import sys
+from .batch import fmt_size
 from .compat import filedialog, messagebox, tk, ttk
 from .config import sanitize_profile
 from .constants import GROUP, GROUP_COLOR, OPTIONS, THEME
 from .pcap_defs import PCAP_AUTO_PKTS, PCAP_CHOICES, PCAP_COVERED, PCAP_FIELD_LABELS, PCAP_RISKY, PcapError, pcap_rules, sanitize_pcap
+from .pcap_report import coverage_lines, coverage_state
 from .pcap_run import pcap_key, pcap_load, pcap_render
 from .pcap_tshark import find_tshark
 from .terms import format_terms, merge_lines
@@ -62,11 +64,16 @@ if tk is not None:
                 "principale.")).pack(anchor="w")
             nb = ttk.Notebook(left)
             nb.pack(fill="both", expand=True)
-            tab1, tab_r, tab2, tab3 = (ttk.Frame(nb, padding=4) for _ in range(4))
+            tab1, tab_r, tab2, tab_c, tab3 = (ttk.Frame(nb, padding=4) for _ in range(5))
             nb.add(tab1, text="Campi")
             nb.add(tab_r, text="Regole")
             nb.add(tab2, text="Parole")
+            nb.add(tab_c, text="Copertura")
             nb.add(tab3, text="tshark")
+            self.cov_text = tk.Text(tab_c, wrap="word", height=18, width=38, font=app._mono(), bg=THEME["card"],
+                                    fg=THEME["fg"], relief="flat", borderwidth=0, state="disabled")
+            self.cov_text.pack(fill="both", expand=True)
+            self._show_cov(None)
             lf = ttk.LabelFrame(tab1, text="Cosa anonimizzare", padding=8)
             lf.pack(fill="x")
             for k, lab in PCAP_FIELD_LABELS:
@@ -279,6 +286,37 @@ if tk is not None:
                     self.after_cancel(self._after)
                 self._after = self.after(600, self._auto)
 
+        def _show_cov(self, res):
+            """Scheda «Copertura»: quanto della cattura e' finito nel report."""
+            t = self.cov_text
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            if res is None:
+                t.insert("1.0", "Apri un pcap: qui vedi quante informazioni del file originale sono nel report "
+                                "(pacchetti, flussi, DNS, HTTP, TLS…).")
+            else:
+                an = res.analyzer
+                L = [f"Cattura: {an.pkts:,} pacchetti, {fmt_size(an.bytes)} sul filo",
+                     f"Report: {fmt_size(len(res.text.encode('utf-8')))} di testo", ""]
+                for lab, a, b, pc in coverage_lines(res.coverage):
+                    bar = "█" * int(round(pc / 10)) + "░" * (10 - int(round(pc / 10)))
+                    L.append(f"{lab}\n  {bar} {a:,} / {b:,} ({pc:.0f}%)")
+                state, part = coverage_state(res.coverage)
+                L += ["", "Lettura: " + ("COMPLETA. Ogni flusso ed evento decodificato è nel report; l'elenco dei "
+                                         "pacchetti è solo un campione (tutti i pacchetti sono però contati nei "
+                                         "flussi)." if state == "completa" else
+                                         "PARZIALE (" + ", ".join(f"{n} {pc:.0f}%" for n, pc in part) +
+                                         "). Alza il livello di dettaglio per includere di più."),
+                      "", "Non incluso: contenuto cifrato (TLS), byte grezzi oltre le anteprime, dettagli dei singoli "
+                          "pacchetti fuori dal campione."]
+                if an.flows_dropped:
+                    L.append(f"Flussi non tracciati (limite): {an.flows_dropped:,} pacchetti.")
+                bad = an.anom.get("Packets that could not be decoded")
+                if bad:
+                    L.append(f"Pacchetti illeggibili saltati: {bad:,}.")
+                t.insert("1.0", "\n".join(L))
+            t.configure(state="disabled")
+
         # -- due pannelli sincronizzati
         def _yview(self, *a):
             for t in self.texts:
@@ -483,6 +521,7 @@ if tk is not None:
                 t.delete("1.0", "end")
                 t.insert("1.0", body)
             self._highlight(res)
+            self._show_cov(res)
             self.app._refresh_map()
             n = sum(res.counts.values())
             self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti." +

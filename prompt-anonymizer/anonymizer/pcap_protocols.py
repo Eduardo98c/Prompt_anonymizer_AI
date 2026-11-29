@@ -298,7 +298,7 @@ def parse_dhcp(p):
         ln = p[i + 1]
         v = p[i + 2:i + 2 + ln]
         if code == 53 and ln == 1:
-            ev["type"] = DHCP_TYPES.get(v[0], str(v[0]))
+            ev["type"] = DHCP_TYPES.get(v[0], str(v[0])) if v else "?"
         elif code == 12:
             ev["hostname"] = v.decode("latin-1").strip("\x00")
         elif code == 50 and ln == 4:

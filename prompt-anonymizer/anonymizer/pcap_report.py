@@ -183,7 +183,45 @@ def _link_names(links):
     return ", ".join(names.get(k, f"link{k}") for k in links)
 
 
-def _cap_note(rep, shown, total, what):
+COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "dns": "Richieste DNS",
+              "http": "Messaggi HTTP", "tls": "Flussi TLS", "other": "Altri dati applicativi",
+              "preview": "Payload non riconosciuti", "hosts": "Host nell'inventario"}
+
+
+def _cov(cfg, key, shown, total):
+    """Registra quanto di una sezione e' finito nel report (shown) rispetto a quanto c'era (total)."""
+    lst = cfg.get("_cov")
+    if lst is not None and total:
+        lst.append((key, min(shown, total), total))
+
+
+COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "dns": "DNS queries",
+                 "http": "HTTP messages", "tls": "TLS flows", "other": "other application data",
+                 "preview": "unrecognized payloads", "hosts": "hosts in the inventory"}
+
+
+def coverage_lines(cov, en=False):
+    """[(etichetta, mostrati, totali, percentuale)] nell'ordine di COV_LABELS."""
+    order, lab = list(COV_LABELS), (COV_LABELS_EN if en else COV_LABELS)
+    rows = sorted(cov, key=lambda c: order.index(c[0]) if c[0] in order else 99)
+    return [(lab.get(k, k), a, b, 100.0 * a / b) for k, a, b in rows]
+
+
+def coverage_state(cov):
+    """('completa'|'parziale', [sezioni incomplete]): l'elenco pacchetti e' sempre un campione e non conta."""
+    part = [(COV_LABELS.get(k, k), 100.0 * a / b) for k, a, b in cov if k != "packets" and a < b]
+    return ("parziale" if part else "completa"), part
+
+
+def coverage_short(cov):
+    st, part = coverage_state(cov)
+    if not part:
+        return "completa"
+    return "parziale: " + ", ".join(f"{n.split()[0]} {pc:.0f}%" for n, pc in part[:3])
+
+
+def _cap_note(rep, shown, total, what, key=None):
+    _cov(rep.cfg, key or what, shown, total)
     if total > shown:
         rep.t(f"… {total - shown} more {what} not shown (increase the detail level to see more)\n")
 
@@ -192,6 +230,8 @@ def render_report(an, cfg, path, ts=None):
     """Elenco di Rep (una per sezione). ts: risultati di tshark (opzionale)."""
     cap = an.cap
     secs = []
+    cfg = dict(cfg)
+    cfg["_cov"] = []                 # copertura: quanto di ogni sezione e' nel report
     # ---- summary
     r = Rep(cfg)
     r.t("# PCAP REPORT (anonymized, for analysis)\n")
@@ -232,6 +272,7 @@ def render_report(an, cfg, path, ts=None):
         r = Rep(cfg)
         shown = fl if len(fl) <= cap["flows"] else sorted(sorted(fl, key=lambda f: -(f.by[0] + f.by[1]))[:cap["flows"]],
                                                           key=lambda f: f.id)
+        _cov(cfg, "flows", len(shown), len(fl))
         r.t(f"\n== FLOWS ({len(shown)} of {len(fl)}" + ("" if len(shown) == len(fl) else ", largest by bytes") + ") ==\n")
         r.t("id proto initiator > responder | pkts(fwd/rev) bytes(fwd/rev) | start duration | state | app/info\n")
         for f in shown:
@@ -271,6 +312,7 @@ def render_report(an, cfg, path, ts=None):
         r = Rep(cfg)
         lim = cap["talkers"] * 3
         order = sorted(inv, key=lambda ip: -an.talk.get(ip, (0, 0))[1])[:lim]
+        _cov(cfg, "hosts", len(order), len(inv))
         r.t(f"\n== HOSTS ({len(order)} of {len(inv)}) ==\n")
         r.t("ip | mac(s) seen as source | served ports (proto/port:flows) | client flows | peers | pkts/bytes\n")
         for ip in order:
@@ -318,7 +360,7 @@ def render_report(an, cfg, path, ts=None):
             else:
                 r.t(" [no response seen]")
             r.nl()
-        _cap_note(r, cap["dns"], len(items), "DNS queries")
+        _cap_note(r, cap["dns"], len(items), "DNS queries", "dns")
         secs.append(r)
 
     # ---- HTTP
@@ -388,7 +430,7 @@ def render_report(an, cfg, path, ts=None):
                 r.t("\"\n")
             elif body:
                 r.t(f"    body: {len(body)} bytes (binary)\n")
-        _cap_note(r, len(ev), an.n_http, "HTTP messages")
+        _cap_note(r, len(ev), an.n_http, "HTTP messages", "http")
         secs.append(r)
 
     # ---- TLS
@@ -426,7 +468,7 @@ def render_report(an, cfg, path, ts=None):
             elif not t.get("cipher") and not t.get("sni"):
                 r.t(" (partial/encrypted)")
             r.nl()
-        _cap_note(r, cap["tls"], len(tl), "TLS flows")
+        _cap_note(r, cap["tls"], len(tl), "TLS flows", "tls")
         secs.append(r)
 
     # ---- altri protocolli (DHCP, ARP, ICMP, SNMP, testo...)
@@ -493,7 +535,7 @@ def render_report(an, cfg, path, ts=None):
                     else:
                         emit_text(r, ln)
             r.nl()
-        _cap_note(r, len(ev), an.n_other, "events")
+        _cap_note(r, len(ev), an.n_other, "events", "other")
     if len(r.parts) > n0:
         secs.append(r)
 
@@ -513,7 +555,7 @@ def render_report(an, cfg, path, ts=None):
             if cfg.get("hex"):
                 r.t(" hex=" + hx)
             r.nl()
-        _cap_note(r, len(ev), an.n_preview, "payloads")
+        _cap_note(r, len(ev), an.n_preview, "payloads", "preview")
         secs.append(r)
 
     # ---- anomalie
@@ -541,6 +583,7 @@ def render_report(an, cfg, path, ts=None):
     if ts and ts.get("lines"):
         r = Rep(cfg)
         lines = ts["lines"]
+        _cov(cfg, "packets", len(lines), ts.get("seen", len(lines)))
         r.t(f"\n== PACKETS (tshark: first packets, first 3 of each protocol, anomalies; {len(lines)} of "
             f"{ts.get('seen', len(lines))}) ==\n")
         for no, t, proto, s, d, ln, info, names in lines:
@@ -550,6 +593,7 @@ def render_report(an, cfg, path, ts=None):
         secs.append(r)
     elif an.samples:
         r = Rep(cfg)
+        _cov(cfg, "packets", len(an.samples), an.pkts)
         r.t(f"\n== FIRST PACKETS ({len(an.samples)}) ==\n")
         for no, rel, proto, app, pk in an.samples:
             r.t(f"P{no} {_ts(rel)} {proto}{'/' + app if app and app != proto else ''} ")
@@ -577,4 +621,25 @@ def render_report(an, cfg, path, ts=None):
                 r = Rep(cfg)
                 r.t(f"\n== {title} ==\n" + "\n".join(txt.splitlines()[:cap["tshark"]]) + "\n")
                 secs.append(r)
+    # ---- copertura (inserita dopo il riepilogo): dice all'AI (e a te) quanto della cattura e' nel report
+    cov = list(cfg["_cov"])
+    r = Rep(cfg)
+    r.t("\n== COVERAGE (this report vs. the original capture) ==\n")
+    for lab, a, b, pc in coverage_lines(cov, en=True):
+        r.t(f"{lab}: {a:,} of {b:,} ({pc:.0f}%)\n")
+    state, part = coverage_state(cov)
+    r.t("reading: " + ("complete - every decoded flow/event is listed; the packet list is only a sample, but all "
+                       "packets are counted in the summary and flows\n" if state == "completa" else
+                       "partial - " + ", ".join(f"{COV_LABELS_EN.get(k, k)} {pc:.0f}%" for k, pc in
+                                                [(k, 100.0 * a / b) for k, a, b in cov if k != "packets" and a < b]) +
+                       " (raise the detail level to include more)\n"))
+    r.t("not included: encrypted (TLS) content, raw bytes beyond the short previews, per-packet details of packets "
+        "outside the sample list (their counts/bytes are in the flows)\n")
+    if an.flows_dropped:
+        r.t(f"untracked: {an.flows_dropped:,} packets belong to flows beyond the tracking limit\n")
+    if an.anom.get("Packets that could not be decoded"):
+        r.t(f"undecodable packets skipped: {an.anom['Packets that could not be decoded']:,}\n")
+    r.t(f"size: report ~{_hb(sum(x.n for x in secs))} from a capture of {_hb(an.bytes)} on wire / {an.pkts:,} packets\n")
+    secs.insert(1, r)
+    secs[0].cov = cov
     return secs

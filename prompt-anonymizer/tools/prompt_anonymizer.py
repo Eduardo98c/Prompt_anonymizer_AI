@@ -919,7 +919,10 @@ class Faker:
                 return f"{f}.{l}{r.randint(1, 99)}@example.com"
             return self._unique(g)
         if cat == "ip":
-            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in orig.split(".")]))
+            toks = orig.split(".")
+            if len(toks) != 4 or not all(t.isdigit() and int(t) < 256 for t in toks):
+                return self._gen("code", orig)         # «IP» malformato (es. campo corrotto di un pcap)
+            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in toks]))
         if cat == "ipmask":
             toks = orig.split(".")
             fp = self._fake_ip_parts([int(t) if t.isdigit() else None for t in toks])
@@ -2301,7 +2304,7 @@ TEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 587: "SMTP", 110: "POP3", 143
 
 
 def _ip4(b):
-    return socket.inet_ntoa(b)
+    return socket.inet_ntoa(bytes(b[:4]).ljust(4, b"\0"))      # tollera pacchetti troncati
 
 
 def _ip6(b):
@@ -2437,7 +2440,10 @@ def _dissect_l4(pk, proto, l4):
     elif proto in (1, 58) and len(l4) >= 4:
         pk.update(proto="ICMP" if proto == 1 else "ICMPv6", icmp=(l4[0], l4[1]), payload=l4[8:])
     else:
-        pk["proto"] = IP_PROTOS.get(proto, f"IP-{proto}")
+        name = IP_PROTOS.get(proto, f"IP-{proto}")
+        if proto in (1, 6, 17, 58):               # intestazione L4 troncata (snaplen) o incompleta: niente campi
+            name += "-trunc"
+        pk["proto"] = name
         pk["payload"] = l4
 
 
@@ -2761,7 +2767,7 @@ def parse_dhcp(p):
         ln = p[i + 1]
         v = p[i + 2:i + 2 + ln]
         if code == 53 and ln == 1:
-            ev["type"] = DHCP_TYPES.get(v[0], str(v[0]))
+            ev["type"] = DHCP_TYPES.get(v[0], str(v[0])) if v else "?"
         elif code == 12:
             ev["hostname"] = v.decode("latin-1").strip("\x00")
         elif code == 50 and ln == 4:
@@ -2958,11 +2964,11 @@ class PcapAnalyzer:
                 fl.pk[d] += 1
                 fl.by[d] += pk["len"]
                 pl = pk.get("payload") or b""
-                if proto == "TCP":
+                if proto == "TCP" and "flags" in pk:
                     self._tcp(pk, fl, d, rel, pl)
-                elif proto == "UDP":
+                elif proto == "UDP" and "sport" in pk:
                     app_label = self._udp(pk, fl, d, rel, pl)
-                elif proto in ("ICMP", "ICMPv6"):
+                elif proto in ("ICMP", "ICMPv6") and "icmp" in pk:
                     self._icmp(pk, rel)
                 app_label = app_label or fl.app
         label = app_label or proto
@@ -3345,7 +3351,45 @@ def _link_names(links):
     return ", ".join(names.get(k, f"link{k}") for k in links)
 
 
-def _cap_note(rep, shown, total, what):
+COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "dns": "Richieste DNS",
+              "http": "Messaggi HTTP", "tls": "Flussi TLS", "other": "Altri dati applicativi",
+              "preview": "Payload non riconosciuti", "hosts": "Host nell'inventario"}
+
+
+def _cov(cfg, key, shown, total):
+    """Registra quanto di una sezione e' finito nel report (shown) rispetto a quanto c'era (total)."""
+    lst = cfg.get("_cov")
+    if lst is not None and total:
+        lst.append((key, min(shown, total), total))
+
+
+COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "dns": "DNS queries",
+                 "http": "HTTP messages", "tls": "TLS flows", "other": "other application data",
+                 "preview": "unrecognized payloads", "hosts": "hosts in the inventory"}
+
+
+def coverage_lines(cov, en=False):
+    """[(etichetta, mostrati, totali, percentuale)] nell'ordine di COV_LABELS."""
+    order, lab = list(COV_LABELS), (COV_LABELS_EN if en else COV_LABELS)
+    rows = sorted(cov, key=lambda c: order.index(c[0]) if c[0] in order else 99)
+    return [(lab.get(k, k), a, b, 100.0 * a / b) for k, a, b in rows]
+
+
+def coverage_state(cov):
+    """('completa'|'parziale', [sezioni incomplete]): l'elenco pacchetti e' sempre un campione e non conta."""
+    part = [(COV_LABELS.get(k, k), 100.0 * a / b) for k, a, b in cov if k != "packets" and a < b]
+    return ("parziale" if part else "completa"), part
+
+
+def coverage_short(cov):
+    st, part = coverage_state(cov)
+    if not part:
+        return "completa"
+    return "parziale: " + ", ".join(f"{n.split()[0]} {pc:.0f}%" for n, pc in part[:3])
+
+
+def _cap_note(rep, shown, total, what, key=None):
+    _cov(rep.cfg, key or what, shown, total)
     if total > shown:
         rep.t(f"… {total - shown} more {what} not shown (increase the detail level to see more)\n")
 
@@ -3354,6 +3398,8 @@ def render_report(an, cfg, path, ts=None):
     """Elenco di Rep (una per sezione). ts: risultati di tshark (opzionale)."""
     cap = an.cap
     secs = []
+    cfg = dict(cfg)
+    cfg["_cov"] = []                 # copertura: quanto di ogni sezione e' nel report
     # ---- summary
     r = Rep(cfg)
     r.t("# PCAP REPORT (anonymized, for analysis)\n")
@@ -3394,6 +3440,7 @@ def render_report(an, cfg, path, ts=None):
         r = Rep(cfg)
         shown = fl if len(fl) <= cap["flows"] else sorted(sorted(fl, key=lambda f: -(f.by[0] + f.by[1]))[:cap["flows"]],
                                                           key=lambda f: f.id)
+        _cov(cfg, "flows", len(shown), len(fl))
         r.t(f"\n== FLOWS ({len(shown)} of {len(fl)}" + ("" if len(shown) == len(fl) else ", largest by bytes") + ") ==\n")
         r.t("id proto initiator > responder | pkts(fwd/rev) bytes(fwd/rev) | start duration | state | app/info\n")
         for f in shown:
@@ -3433,6 +3480,7 @@ def render_report(an, cfg, path, ts=None):
         r = Rep(cfg)
         lim = cap["talkers"] * 3
         order = sorted(inv, key=lambda ip: -an.talk.get(ip, (0, 0))[1])[:lim]
+        _cov(cfg, "hosts", len(order), len(inv))
         r.t(f"\n== HOSTS ({len(order)} of {len(inv)}) ==\n")
         r.t("ip | mac(s) seen as source | served ports (proto/port:flows) | client flows | peers | pkts/bytes\n")
         for ip in order:
@@ -3480,7 +3528,7 @@ def render_report(an, cfg, path, ts=None):
             else:
                 r.t(" [no response seen]")
             r.nl()
-        _cap_note(r, cap["dns"], len(items), "DNS queries")
+        _cap_note(r, cap["dns"], len(items), "DNS queries", "dns")
         secs.append(r)
 
     # ---- HTTP
@@ -3550,7 +3598,7 @@ def render_report(an, cfg, path, ts=None):
                 r.t("\"\n")
             elif body:
                 r.t(f"    body: {len(body)} bytes (binary)\n")
-        _cap_note(r, len(ev), an.n_http, "HTTP messages")
+        _cap_note(r, len(ev), an.n_http, "HTTP messages", "http")
         secs.append(r)
 
     # ---- TLS
@@ -3588,7 +3636,7 @@ def render_report(an, cfg, path, ts=None):
             elif not t.get("cipher") and not t.get("sni"):
                 r.t(" (partial/encrypted)")
             r.nl()
-        _cap_note(r, cap["tls"], len(tl), "TLS flows")
+        _cap_note(r, cap["tls"], len(tl), "TLS flows", "tls")
         secs.append(r)
 
     # ---- altri protocolli (DHCP, ARP, ICMP, SNMP, testo...)
@@ -3655,7 +3703,7 @@ def render_report(an, cfg, path, ts=None):
                     else:
                         emit_text(r, ln)
             r.nl()
-        _cap_note(r, len(ev), an.n_other, "events")
+        _cap_note(r, len(ev), an.n_other, "events", "other")
     if len(r.parts) > n0:
         secs.append(r)
 
@@ -3675,7 +3723,7 @@ def render_report(an, cfg, path, ts=None):
             if cfg.get("hex"):
                 r.t(" hex=" + hx)
             r.nl()
-        _cap_note(r, len(ev), an.n_preview, "payloads")
+        _cap_note(r, len(ev), an.n_preview, "payloads", "preview")
         secs.append(r)
 
     # ---- anomalie
@@ -3703,6 +3751,7 @@ def render_report(an, cfg, path, ts=None):
     if ts and ts.get("lines"):
         r = Rep(cfg)
         lines = ts["lines"]
+        _cov(cfg, "packets", len(lines), ts.get("seen", len(lines)))
         r.t(f"\n== PACKETS (tshark: first packets, first 3 of each protocol, anomalies; {len(lines)} of "
             f"{ts.get('seen', len(lines))}) ==\n")
         for no, t, proto, s, d, ln, info, names in lines:
@@ -3712,6 +3761,7 @@ def render_report(an, cfg, path, ts=None):
         secs.append(r)
     elif an.samples:
         r = Rep(cfg)
+        _cov(cfg, "packets", len(an.samples), an.pkts)
         r.t(f"\n== FIRST PACKETS ({len(an.samples)}) ==\n")
         for no, rel, proto, app, pk in an.samples:
             r.t(f"P{no} {_ts(rel)} {proto}{'/' + app if app and app != proto else ''} ")
@@ -3739,6 +3789,27 @@ def render_report(an, cfg, path, ts=None):
                 r = Rep(cfg)
                 r.t(f"\n== {title} ==\n" + "\n".join(txt.splitlines()[:cap["tshark"]]) + "\n")
                 secs.append(r)
+    # ---- copertura (inserita dopo il riepilogo): dice all'AI (e a te) quanto della cattura e' nel report
+    cov = list(cfg["_cov"])
+    r = Rep(cfg)
+    r.t("\n== COVERAGE (this report vs. the original capture) ==\n")
+    for lab, a, b, pc in coverage_lines(cov, en=True):
+        r.t(f"{lab}: {a:,} of {b:,} ({pc:.0f}%)\n")
+    state, part = coverage_state(cov)
+    r.t("reading: " + ("complete - every decoded flow/event is listed; the packet list is only a sample, but all "
+                       "packets are counted in the summary and flows\n" if state == "completa" else
+                       "partial - " + ", ".join(f"{COV_LABELS_EN.get(k, k)} {pc:.0f}%" for k, pc in
+                                                [(k, 100.0 * a / b) for k, a, b in cov if k != "packets" and a < b]) +
+                       " (raise the detail level to include more)\n"))
+    r.t("not included: encrypted (TLS) content, raw bytes beyond the short previews, per-packet details of packets "
+        "outside the sample list (their counts/bytes are in the flows)\n")
+    if an.flows_dropped:
+        r.t(f"untracked: {an.flows_dropped:,} packets belong to flows beyond the tracking limit\n")
+    if an.anom.get("Packets that could not be decoded"):
+        r.t(f"undecodable packets skipped: {an.anom['Packets that could not be decoded']:,}\n")
+    r.t(f"size: report ~{_hb(sum(x.n for x in secs))} from a capture of {_hb(an.bytes)} on wire / {an.pkts:,} packets\n")
+    secs.insert(1, r)
+    secs[0].cov = cov
     return secs
 # @module: pcap_tshark | PCAP: integrazione opzionale con tshark (Wireshark)
 
@@ -3841,7 +3912,7 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
 
 
 # ---- orchestrazione ---------------------------------------------------------------------------------------------------
-PcapResult = namedtuple("PcapResult", "text counts notes opts analyzer original items")
+PcapResult = namedtuple("PcapResult", "text counts notes opts analyzer original items coverage")
 
 
 def pcap_analyze(path, cfg, cancel=None, progress=None):
@@ -3850,13 +3921,21 @@ def pcap_analyze(path, cfg, cancel=None, progress=None):
         size = max(1, os.path.getsize(path))
     except OSError as e:
         raise PcapError(str(e))
+    bad, first_err = 0, None
     for i, (ts, link, data, olen, pos) in enumerate(iter_pcap(path)):
-        an.feed(ts, link, data, olen)
+        try:
+            an.feed(ts, link, data, olen)
+        except Exception as e:                    # un pacchetto anomalo non deve far fallire tutto il file
+            bad += 1
+            first_err = first_err or f"{type(e).__name__}: {e}"
         if (i & 0x7FF) == 0:
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
             if progress:
                 progress(min(1.0, pos / size))
+    if bad:
+        an._anom("Packets that could not be decoded", f"{bad} skipped (first error: {first_err})")
+        an.anom["Packets that could not be decoded"] = bad
     an.finish()
     if progress:
         progress(1.0)
@@ -3937,7 +4016,7 @@ def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", c
     if not original.endswith("\n"):
         original += "\n"
     items.sort(key=lambda it: it.start)
-    return PcapResult(text, counts, notes, opts, an, original, items)
+    return PcapResult(text, counts, notes, opts, an, original, items, list(getattr(secs[0], "cov", [])))
 
 
 def pcap_to_text(engine, path, cfg, profile_opts, custom="", ignore="", cancel=None, progress=None, tshark=None):
@@ -4084,6 +4163,10 @@ def batch_run(engine, items, dst, opts, custom="", ignore="", reset=False, pcap_
                 with open(tmp, "w", encoding="utf-8", newline="\n") as out:
                     out.write(res.text)
                 info["counts"] = res.counts
+                info["cov"] = coverage_short(res.coverage)
+                info["cov_lines"] = [f"{lab}: {a:,} di {b:,} ({pc:.0f}%)" for lab, a, b, pc in
+                                     coverage_lines(res.coverage)]
+                info["cov_size"] = (res.analyzer.pkts, res.analyzer.bytes, len(res.text.encode("utf-8")))
                 if res.notes:
                     info["note"] = "; ".join(res.notes)
                 if verify:
@@ -4095,7 +4178,7 @@ def batch_run(engine, items, dst, opts, custom="", ignore="", reset=False, pcap_
             _rm(tmp)
             ev("end", i, "annullato", info)
             raise
-        except (OSError, PcapError, UnicodeError, ValueError) as e:
+        except Exception as e:                       # Cancelled e' gestito sopra: qui un file rotto non ferma il resto
             _rm(tmp)
             status, info["note"] = "errore", f"{type(e).__name__}: {e}"
         results.append((it, status, info))
@@ -4122,7 +4205,8 @@ def batch_summary_text(results, skipped_binary, elapsed, src, dst):
         tot.update(info["counts"])
         extra = f"  sospetti: {info['suspects']}" if info.get("suspects") else ""
         note = f"  [{info['note']}]" if info.get("note") else ""
-        L.append(f"{st:9} {it.rel}  ({fmt_size(it.size)}, {n} sostituzioni){extra}{note}")
+        cov = f"  copertura: {info['cov']}" if info.get("cov") else ""
+        L.append(f"{st:9} {it.rel}  ({fmt_size(it.size)}, {n} sostituzioni){extra}{cov}{note}")
     if skipped_binary:
         L += ["", "File binari non elaborati (copiali a mano solo se non contengono dati sensibili):"]
         L += [f"  {it.rel}" for it in skipped_binary]
@@ -4960,11 +5044,16 @@ if tk is not None:
                 "principale.")).pack(anchor="w")
             nb = ttk.Notebook(left)
             nb.pack(fill="both", expand=True)
-            tab1, tab_r, tab2, tab3 = (ttk.Frame(nb, padding=4) for _ in range(4))
+            tab1, tab_r, tab2, tab_c, tab3 = (ttk.Frame(nb, padding=4) for _ in range(5))
             nb.add(tab1, text="Campi")
             nb.add(tab_r, text="Regole")
             nb.add(tab2, text="Parole")
+            nb.add(tab_c, text="Copertura")
             nb.add(tab3, text="tshark")
+            self.cov_text = tk.Text(tab_c, wrap="word", height=18, width=38, font=app._mono(), bg=THEME["card"],
+                                    fg=THEME["fg"], relief="flat", borderwidth=0, state="disabled")
+            self.cov_text.pack(fill="both", expand=True)
+            self._show_cov(None)
             lf = ttk.LabelFrame(tab1, text="Cosa anonimizzare", padding=8)
             lf.pack(fill="x")
             for k, lab in PCAP_FIELD_LABELS:
@@ -5177,6 +5266,37 @@ if tk is not None:
                     self.after_cancel(self._after)
                 self._after = self.after(600, self._auto)
 
+        def _show_cov(self, res):
+            """Scheda «Copertura»: quanto della cattura e' finito nel report."""
+            t = self.cov_text
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            if res is None:
+                t.insert("1.0", "Apri un pcap: qui vedi quante informazioni del file originale sono nel report "
+                                "(pacchetti, flussi, DNS, HTTP, TLS…).")
+            else:
+                an = res.analyzer
+                L = [f"Cattura: {an.pkts:,} pacchetti, {fmt_size(an.bytes)} sul filo",
+                     f"Report: {fmt_size(len(res.text.encode('utf-8')))} di testo", ""]
+                for lab, a, b, pc in coverage_lines(res.coverage):
+                    bar = "█" * int(round(pc / 10)) + "░" * (10 - int(round(pc / 10)))
+                    L.append(f"{lab}\n  {bar} {a:,} / {b:,} ({pc:.0f}%)")
+                state, part = coverage_state(res.coverage)
+                L += ["", "Lettura: " + ("COMPLETA. Ogni flusso ed evento decodificato è nel report; l'elenco dei "
+                                         "pacchetti è solo un campione (tutti i pacchetti sono però contati nei "
+                                         "flussi)." if state == "completa" else
+                                         "PARZIALE (" + ", ".join(f"{n} {pc:.0f}%" for n, pc in part) +
+                                         "). Alza il livello di dettaglio per includere di più."),
+                      "", "Non incluso: contenuto cifrato (TLS), byte grezzi oltre le anteprime, dettagli dei singoli "
+                          "pacchetti fuori dal campione."]
+                if an.flows_dropped:
+                    L.append(f"Flussi non tracciati (limite): {an.flows_dropped:,} pacchetti.")
+                bad = an.anom.get("Packets that could not be decoded")
+                if bad:
+                    L.append(f"Pacchetti illeggibili saltati: {bad:,}.")
+                t.insert("1.0", "\n".join(L))
+            t.configure(state="disabled")
+
         # -- due pannelli sincronizzati
         def _yview(self, *a):
             for t in self.texts:
@@ -5381,6 +5501,7 @@ if tk is not None:
                 t.delete("1.0", "end")
                 t.insert("1.0", body)
             self._highlight(res)
+            self._show_cov(res)
             self.app._refresh_map()
             n = sum(res.counts.values())
             self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti." +
@@ -5457,11 +5578,15 @@ if tk is not None:
             super().__init__(app)
             self.app = app
             self.title("Anonimizza una cartella")
-            self.geometry("1060x700")
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1100, sw - 60)}x{min(820, sh - 110)}+30+30")
+            self.minsize(800, 520)
             self.configure(bg=THEME["bg"])
             self.items, self.running, self.cancel_ev, self.q = [], False, None, None
             self.prof_name = app.active
             gradient_strip(self, 4).pack(fill="x")
+            bot = ttk.Frame(self, padding=(12, 8))
+            bot.pack(side="bottom", fill="x")        # impacchettata per prima: i pulsanti restano sempre visibili
             top = ttk.Frame(self, padding=(12, 10))
             top.pack(fill="x")
             top.columnconfigure(1, weight=1)
@@ -5475,8 +5600,23 @@ if tk is not None:
             de.grid(row=1, column=1, sticky="ew", padx=6, pady=2)
             de.bind("<KeyRelease>", lambda ev: (setattr(self, "auto_dst", False), self._rescan_later()))
             ttk.Button(top, text="Sfoglia…", command=self.pick_dst).grid(row=1, column=2)
-            op = ttk.LabelFrame(self, text="Opzioni", padding=8)
-            op.pack(fill="x", padx=12)
+            pr = ttk.Frame(self, padding=(12, 6, 12, 0))
+            pr.pack(fill="x")
+            ttk.Label(pr, text="Profilo di regole:").pack(side="left")
+            self.prof_var = tk.StringVar(value=self.prof_name)
+            self.prof_box = ttk.Combobox(pr, state="readonly", textvariable=self.prof_var, width=26,
+                                         values=list(app.profiles))
+            self.prof_box.pack(side="left", padx=6)
+            self.prof_box.bind("<<ComboboxSelected>>", lambda ev: self._on_profile())
+            ttk.Label(pr, style="Muted.TLabel", text="le modifiche si salvano subito nel profilo").pack(side="left", padx=6)
+            self._loading = False
+            nb = ttk.Notebook(self)
+            nb.pack(fill="x", padx=12, pady=(4, 0))
+            op, tab_r, tab_w, tab_p = (ttk.Frame(nb, padding=8) for _ in range(4))
+            nb.add(op, text="File e output")
+            nb.add(tab_r, text="Regole del profilo")
+            nb.add(tab_w, text="Parole")
+            nb.add(tab_p, text="PCAP")
             self.rec = tk.BooleanVar(value=True)
             self.pcap = tk.BooleanVar(value=True)
             self.over = tk.BooleanVar(value=False)
@@ -5501,40 +5641,45 @@ if tk is not None:
             e.pack(side="left", padx=6)
             e.bind("<KeyRelease>", lambda ev: self._rescan_later())
             ttk.Label(r2, text="es.  .txt .log .csv .sql", style="Muted.TLabel").pack(side="left")
-            ttk.Label(r2, text="   Profilo:").pack(side="left")
-            self.prof_var = tk.StringVar(value=self.prof_name)
-            self.prof_box = ttk.Combobox(r2, state="readonly", textvariable=self.prof_var, width=22,
-                                         values=list(app.profiles))
-            self.prof_box.pack(side="left", padx=6)
-            self.prof_box.bind("<<ComboboxSelected>>", lambda ev: setattr(self, "prof_name", self.prof_var.get()))
+            self._build_rules_tab(tab_r)
+            self._build_words_tab(tab_w)
+            self._build_pcap_tab(tab_p)
+            self._load_profile()
             self.scan_lbl = ttk.Label(self, text="Scegli la cartella da anonimizzare.", style="Muted.TLabel")
             self.scan_lbl.pack(anchor="w", padx=14, pady=(8, 2))
             mid = ttk.Frame(self)
             mid.pack(fill="both", expand=True, padx=12)
-            cols = ("tipo", "dim", "stato", "sost")
-            self.tree = ttk.Treeview(mid, columns=cols, show="tree headings", selectmode="browse")
+            cols = ("tipo", "dim", "stato", "sost", "cov")
+            self.tree = ttk.Treeview(mid, columns=cols, show="tree headings", selectmode="browse",
+                                     height=4)
             self.tree.heading("#0", text="File")
             for c, t, w in (("tipo", "Tipo", 70), ("dim", "Dimensione", 90), ("stato", "Stato", 230),
-                            ("sost", "Sostituzioni", 110)):
+                            ("sost", "Sostituzioni", 110), ("cov", "Copertura pcap", 190)):
                 self.tree.heading(c, text=t)
-                self.tree.column(c, width=w, anchor="w" if c in ("tipo", "stato") else "e", stretch=(c == "stato"))
+                self.tree.column(c, width=w, anchor="w" if c in ("tipo", "stato", "cov") else "e",
+                                 stretch=(c == "stato"))
             self.tree.column("#0", width=420, stretch=True)
             ys = ttk.Scrollbar(mid, command=self.tree.yview)
             self.tree.configure(yscrollcommand=ys.set)
             ys.pack(side="right", fill="y")
             self.tree.pack(fill="both", expand=True)
+            self.row_info = {}
+            self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_detail())
             self.tree.tag_configure("ok", foreground="#1b7f4b")
             self.tree.tag_configure("err", foreground="#c0392b")
             self.tree.tag_configure("skip", foreground="#7f8c9a")
             self.tree.tag_configure("run", background="#fff3c4")
-            bot = ttk.Frame(self, padding=(12, 8))
-            bot.pack(fill="x")
             self.prog = ttk.Progressbar(bot, mode="determinate", maximum=100)
             self.prog.pack(fill="x")
             self.info = tk.StringVar(value="")
             ttk.Label(bot, textvariable=self.info, anchor="w").pack(fill="x", pady=(4, 0))
             self.eta = tk.StringVar(value="")
             ttk.Label(bot, textvariable=self.eta, anchor="w", style="Muted.TLabel").pack(fill="x")
+            self.detail = tk.StringVar(value="Seleziona un file per vedere i dettagli (per i pcap: quanto del file "
+                                             "originale è nel report).")
+            dl = ttk.Label(bot, textvariable=self.detail, anchor="w", justify="left", wraplength=1000)
+            dl.pack(fill="x", pady=(4, 0))
+            bot.bind("<Configure>", lambda e: dl.configure(wraplength=max(300, e.width - 30)))
             btns = ttk.Frame(bot)
             btns.pack(fill="x", pady=(6, 0))
             self.go_btn = ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start)
@@ -5547,6 +5692,169 @@ if tk is not None:
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
+
+        # -- profilo: regole, parole e impostazioni PCAP modificabili da qui
+        def _pdata(self):
+            app = self.app
+            return app.current_settings() if self.prof_name == app.active else sanitize_profile(
+                app.profiles.get(self.prof_name))
+
+        def _store(self, key, value):
+            """Scrive una chiave nel profilo scelto (anche nei widget della finestra principale se e' attivo)."""
+            app = self.app
+            prof = app.profiles.get(self.prof_name)
+            if prof is None:
+                return
+            prof[key] = value
+            if self.prof_name == app.active:
+                if key == "options":
+                    for k, v in value.items():
+                        if k in app.vars and app.vars[k].get() != v:
+                            app.vars[k].set(v)
+                elif key == "pcap":
+                    app.pcap_cfg = dict(value)
+            app._write_config()
+            app._update_dirty_label()
+
+        def _on_profile(self):
+            name = self.prof_var.get()
+            if name in self.app.profiles and name != self.prof_name:
+                self.prof_name = name
+                self._load_profile()
+
+        def _build_rules_tab(self, parent):
+            ttk.Label(parent, style="Muted.TLabel", text="Regole di rilevamento per i file di testo del profilo "
+                      "(per le regole numeriche/date avanzate usa la finestra principale).").pack(anchor="w")
+            wrap = ttk.Frame(parent)
+            wrap.pack(fill="both", expand=True)
+            cv = tk.Canvas(wrap, highlightthickness=0, bd=0, bg=THEME["bg"], height=120)
+            sb = ttk.Scrollbar(wrap, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            cv.pack(side="left", fill="both", expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            self.opt_vars = {}
+            for i, (k, lab, _dv) in enumerate(OPTIONS):
+                v = tk.BooleanVar(value=False)
+                v.trace_add("write", lambda *_a, k=k: self._opt_changed(k))
+                self.opt_vars[k] = v
+                ttk.Checkbutton(inner, text=lab, variable=v).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16))
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
+                                                     else 1, "units"))
+
+        def _opt_changed(self, k):
+            if self._loading:
+                return
+            o = dict(self._pdata()["options"])
+            o[k] = self.opt_vars[k].get()
+            self._store("options", o)
+
+        def _build_words_tab(self, parent):
+            self.list_w = {}
+            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / regex:)"),
+                                                 ("ignore", "Valori da NON toccare MAI"))):
+                lf = ttk.LabelFrame(parent, text=title, padding=4)
+                lf.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
+                parent.columnconfigure(col, weight=1)
+                t = tk.Text(lf, height=4, width=30, font=self.app._mono(), wrap="none")
+                t.pack(fill="both", expand=True)
+                t.bind("<KeyRelease>", lambda e, k=kind: self._list_edited(k))
+                self.list_w[kind] = t
+
+        def _list_key(self, kind):
+            return "ignore_values" if kind == "ignore" else "custom_terms"
+
+        def _list_edited(self, kind):
+            if self._loading:
+                return
+            txt = self.list_w[kind].get("1.0", "end-1c")
+            if txt == self._pdata()[self._list_key(kind)]:
+                return
+            app = self.app
+            if self.prof_name == app.active:
+                w = app.ignore if kind == "ignore" else app.custom
+                w.delete("1.0", "end")
+                w.insert("1.0", txt)
+                app._commit_lists()
+            else:
+                self._store(self._list_key(kind), txt)
+
+        def _build_pcap_tab(self, parent):
+            self.pc_vars, self.pc_combos = {}, {}
+            wrap = ttk.Frame(parent)
+            wrap.pack(fill="both", expand=True)
+            cv = tk.Canvas(wrap, highlightthickness=0, bd=0, bg=THEME["bg"], height=110)
+            sb = ttk.Scrollbar(wrap, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            cv.pack(side="left", fill="both", expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
+                                                     else 1, "units"))
+            for i, (k, lab) in enumerate((("engine", "Motore"), ("detail", "Livello di dettaglio"),
+                                          ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti"))):
+                fr = ttk.Frame(inner)
+                fr.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16), pady=(0, 4))
+                ttk.Label(fr, text=lab).pack(anchor="w")
+                v = tk.StringVar()
+                cb = ttk.Combobox(fr, state="readonly", textvariable=v, width=34,
+                                  values=[x[1] for x in PCAP_CHOICES[k]])
+                cb.pack(anchor="w")
+                cb.bind("<<ComboboxSelected>>", lambda e: self._pcap_changed())
+                self.pc_combos[k] = v
+            for i, (k, lab) in enumerate(PCAP_FIELD_LABELS):
+                v = tk.BooleanVar(value=False)
+                v.trace_add("write", lambda *_a: self._pcap_changed())
+                self.pc_vars[k] = v
+                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=2 + i // 2, column=i % 2, sticky="w",
+                                                                         padx=(0, 16))
+            ttk.Button(inner, text="Regole e liste avanzate PCAP…", command=self._open_pcap_win).grid(
+                row=2 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
+            ttk.Label(inner, style="Muted.TLabel", wraplength=420, justify="left", text=(
+                "«Molto dettagliato» produce report molto lunghi. Dopo l'elaborazione la colonna «Copertura pcap» "
+                "dice quanto del file originale è nel report.")).grid(row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2,
+                                                                       column=0, columnspan=2, sticky="w")
+
+        def _open_pcap_win(self):
+            self.app.open_pcap()
+            w = self.app.pcap_win
+            if w is not None:
+                w.prof_var.set(self.prof_name)
+                w._on_profile()
+
+        def _pcap_changed(self):
+            if self._loading:
+                return
+            c = dict(self._pdata()["pcap"])
+            c.update({k: v.get() for k, v in self.pc_vars.items()})
+            for k, v in self.pc_combos.items():
+                for val, lab in PCAP_CHOICES[k]:
+                    if lab == v.get():
+                        c[k] = val
+            self._store("pcap", sanitize_pcap(c))
+
+        def _load_profile(self):
+            d = self._pdata()
+            pc = sanitize_pcap(d.get("pcap"))
+            self._loading = True
+            try:
+                for k, v in self.opt_vars.items():
+                    v.set(bool(d["options"].get(k, DEFAULT_OPTS.get(k, False))))
+                for kind, t in self.list_w.items():
+                    t.delete("1.0", "end")
+                    t.insert("1.0", d[self._list_key(kind)])
+                for k, v in self.pc_vars.items():
+                    v.set(pc[k])
+                for k, v in self.pc_combos.items():
+                    v.set(dict(PCAP_CHOICES[k])[pc[k]])
+            finally:
+                self._loading = False
 
         # -- scelta cartelle e scansione
         def pick_src(self):
@@ -5571,6 +5879,8 @@ if tk is not None:
                 if self.prof_name not in self.app.profiles:
                     self.prof_name = self.app.active
                     self.prof_var.set(self.prof_name)
+                if not self.running:
+                    self._load_profile()
 
         def _rescan_later(self):
             if self.running:
@@ -5600,7 +5910,7 @@ if tk is not None:
                 self.rows[i] = self.tree.insert("", "end", text=it.rel,
                                                 values=(kind, fmt_size(it.size),
                                                         "da saltare (binario)" if it.kind == "binary" else "in attesa",
-                                                        ""), tags=("skip",) if it.kind == "binary" else ())
+                                                        "", ""), tags=("skip",) if it.kind == "binary" else ())
             todo = [it for it in self.items if it.kind != "binary"]
             nb = len(self.items) - len(todo)
             tot = sum(it.size for it in todo)
@@ -5611,9 +5921,7 @@ if tk is not None:
 
         # -- esecuzione
         def _params(self):
-            app = self.app
-            d = app.current_settings() if self.prof_name == app.active else sanitize_profile(
-                app.profiles.get(self.prof_name))
+            d = self._pdata()
             opts = dict(d["options"])
             opts["num"] = dict(d["number_options"])
             return opts, d["custom_terms"], d["ignore_values"], d["pcap"]
@@ -5655,6 +5963,7 @@ if tk is not None:
             self.meter = EtaMeter(self.total)
             self.todo_idx = {id(it): k for k, it in enumerate(self.items)}
             self.results, self.skipped_bin = [], [it for it in self.items if it.kind == "binary"]
+            self.row_info.clear()
             ev, q, engine, items, over, ver = self.cancel_ev, self.q, app.engine, self.items, self.over.get(), self.ver.get()
 
             def work():
@@ -5699,6 +6008,9 @@ if tk is not None:
                         self.tree.item(self.rows[k], tags=({"ok": "ok", "errore": "err"}.get(status, "skip"),))
                         self.tree.set(self.rows[k], "stato", txt)
                         self.tree.set(self.rows[k], "sost", f"{n:,}" if status == "ok" else "")
+                        if inf.get("cov"):
+                            self.tree.set(self.rows[k], "cov", inf["cov"])
+                        self.row_info[self.rows[k]] = inf
                         self.results.append((self.cur, status, inf))
                     elif m[0] == "finished":
                         fin = m
@@ -5714,6 +6026,22 @@ if tk is not None:
                 self.after(150, self._poll)
                 return
             self._finish(fin[1], fin[2])
+
+        def _show_detail(self):
+            sel = self.tree.selection()
+            if not sel:
+                return
+            inf = self.row_info.get(sel[0])
+            if not inf:
+                self.detail.set("Nessun dettaglio ancora per questo file.")
+                return
+            if inf.get("cov_lines"):
+                pk, by, out = inf["cov_size"]
+                self.detail.set(f"Capture: {pk:,} pacchetti, {fmt_size(by)}  →  report {fmt_size(out)}.  Copertura: "
+                                + " · ".join(inf["cov_lines"]) + (f"  [{inf['note']}]" if inf.get("note") else ""))
+            else:
+                self.detail.set(f"{sum(inf['counts'].values()):,} sostituzioni" + (f"  [{inf['note']}]"
+                                                                                   if inf.get("note") else ""))
 
         def nfiles(self):
             return sum(1 for it in self.items if it.kind != "binary")

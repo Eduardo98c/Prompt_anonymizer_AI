@@ -502,7 +502,10 @@ class Faker:
                 return f"{f}.{l}{r.randint(1, 99)}@example.com"
             return self._unique(g)
         if cat == "ip":
-            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in orig.split(".")]))
+            toks = orig.split(".")
+            if len(toks) != 4 or not all(t.isdigit() and int(t) < 256 for t in toks):
+                return self._gen("code", orig)         # «IP» malformato (es. campo corrotto di un pcap)
+            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in toks]))
         if cat == "ipmask":
             toks = orig.split(".")
             fp = self._fake_ip_parts([int(t) if t.isdigit() else None for t in toks])

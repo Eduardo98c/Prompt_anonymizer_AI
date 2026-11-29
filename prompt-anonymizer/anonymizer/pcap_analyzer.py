@@ -138,11 +138,11 @@ class PcapAnalyzer:
                 fl.pk[d] += 1
                 fl.by[d] += pk["len"]
                 pl = pk.get("payload") or b""
-                if proto == "TCP":
+                if proto == "TCP" and "flags" in pk:
                     self._tcp(pk, fl, d, rel, pl)
-                elif proto == "UDP":
+                elif proto == "UDP" and "sport" in pk:
                     app_label = self._udp(pk, fl, d, rel, pl)
-                elif proto in ("ICMP", "ICMPv6"):
+                elif proto in ("ICMP", "ICMPv6") and "icmp" in pk:
                     self._icmp(pk, rel)
                 app_label = app_label or fl.app
         label = app_label or proto

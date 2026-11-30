@@ -1,7 +1,7 @@
 # Prompt Anonymizer — architettura e mappa dei moduli
 
 > File **generato automaticamente** da `split_project.py` — non modificarlo a mano.
-> Sorgente: `prompt_anonymizer.py` (9,516 righe, sha256 `a6f28f1bbbdb`) · generato il 2026-11-30
+> Sorgente: `prompt_anonymizer.py` (9,654 righe, sha256 `8ef398ecebcb`) · generato il 2026-11-30
 
 ## Come riprendere il lavoro (anche con un'altra AI)
 
@@ -196,15 +196,15 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 - `config_path()` (righe 2256-2269) File di configurazione nella stessa cartella del programma.
 - `save_config(data, path=None)` (righe 2272-2276)
 - costanti/variabili (righe 2281-2282): `DEFAULT_PROFILE_NAME`, `MAX_PROFILE_NAME`
-- `make_profile(enabled=None, num=None, custom='', ignore='')` (righe 5505-5509) enabled=None -> spunte di default; altrimenti sono attive solo le chiavi elencate.
-- costanti/variabili (righe 5513-5523): `PRESET_PROFILES`
-- `clean_name(name)` (righe 5526-5527)
-- `unique_name(base, existing)` (righe 5530-5537)
-- `sanitize_profile(d)` (righe 5540-5571) Profilo completo e valido a partire da un dict qualsiasi (chiavi mancanti -> default).
-- `normalize_config(d)` (righe 5574-5603) Porta qualsiasi formato al v2 (con profili): file piatto delle versioni precedenti,
-- `default_config()` (righe 5606-5609)
-- `get_profile(cfg, name=None)` (righe 5612-5624) Profilo per nome (senza badare alle maiuscole) o quello attivo; None se non esiste.
-- `load_config(path=None)` (righe 5627-5633) Configurazione in formato v2, oppure {} se il file manca o non e' valido.
+- `make_profile(enabled=None, num=None, custom='', ignore='')` (righe 5509-5513) enabled=None -> spunte di default; altrimenti sono attive solo le chiavi elencate.
+- costanti/variabili (righe 5517-5527): `PRESET_PROFILES`
+- `clean_name(name)` (righe 5530-5531)
+- `unique_name(base, existing)` (righe 5534-5541)
+- `sanitize_profile(d)` (righe 5544-5575) Profilo completo e valido a partire da un dict qualsiasi (chiavi mancanti -> default).
+- `normalize_config(d)` (righe 5578-5607) Porta qualsiasi formato al v2 (con profili): file piatto delle versioni precedenti,
+- `default_config()` (righe 5610-5613)
+- `get_profile(cfg, name=None)` (righe 5616-5628) Profilo per nome (senza badare alle maiuscole) o quello attivo; None se non esiste.
+- `load_config(path=None)` (righe 5631-5637) Configurazione in formato v2, oppure {} se il file manca o non e' valido.
 
 ### `anonymizer/session_store.py` — Libreria di sessioni di mappatura su disco (salvataggio automatico, elenco, unione) e ripristino di cartelle
 
@@ -369,7 +369,7 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 
 ### `anonymizer/pcap_run.py` — PCAP: orchestrazione (lettura, cache, rendering + anonimizzazione del report)
 
-~221 righe · dipende da: `constants`, `patterns`, `pcap_analyzer`, `pcap_defs`, `pcap_reader`, `pcap_report`, `pcap_tshark`, `pcap_zeek`, `textio` · usato da: `app_main`, `batch`, `gui_pcap`
+~225 righe · dipende da: `constants`, `patterns`, `pcap_analyzer`, `pcap_defs`, `pcap_reader`, `pcap_report`, `pcap_tshark`, `pcap_zeek`, `textio` · usato da: `app_main`, `batch`, `gui_pcap`
 
 - costanti/variabili (righe 5064-5064): `PcapResult`
 - `pcap_analyze(path, cfg, cancel=None, progress=None)` (righe 5067-5091)
@@ -378,86 +378,86 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 - `pcap_key(path, cfg, tshark)` (righe 5110-5119) Cosa, della lettura del file, dipende dalle impostazioni: cambiandole serve rileggere il pcap;
 - **class `_EitherSet`** (righe 5122-5128) Evento 'annulla' che scatta se lo e' uno dei due.
   - metodi: __init__, is_set
-- `pcap_load(path, cfg, cancel=None, progress=None, tshark=None)` (righe 5131-5180) Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola.
-- costanti/variabili (righe 5183-5185): `_COMMON_TOKENS`
-- `_alias_labels(val, cat)` (righe 5188-5199) Forme brevi di un valore appreso che compaiono da sole nel testo (es. srv-fatture da srv-fatture.acme.it).
-- `trie_regex(words)` (righe 5202-5220) Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
-- `learned_pass(secs, cfg)` (righe 5223-5260) Ogni host/utente/segreto riconosciuto in una sezione va sostituito ANCHE dove compare senza contesto
-- `pcap_render(engine, loaded, path, cfg, profile_opts, custom='', ignore='', cancel=None, progress=None)` (righe 5263-5300) Dati gia' letti -> report originale + anonimizzato (veloce). Le sostituzioni hanno posizioni
-- `pcap_to_text(engine, path, cfg, profile_opts, custom='', ignore='', cancel=None, progress=None, tsha…)` (righe 5303-5308) Pcap/pcapng -> report testuale gia' anonimizzato (mappatura condivisa con il resto del programma).
+- `pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None)` (righe 5131-5184) Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola.
+- costanti/variabili (righe 5187-5189): `_COMMON_TOKENS`
+- `_alias_labels(val, cat)` (righe 5192-5203) Forme brevi di un valore appreso che compaiono da sole nel testo (es. srv-fatture da srv-fatture.acme.it).
+- `trie_regex(words)` (righe 5206-5224) Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
+- `learned_pass(secs, cfg)` (righe 5227-5264) Ogni host/utente/segreto riconosciuto in una sezione va sostituito ANCHE dove compare senza contesto
+- `pcap_render(engine, loaded, path, cfg, profile_opts, custom='', ignore='', cancel=None, progress=None)` (righe 5267-5304) Dati gia' letti -> report originale + anonimizzato (veloce). Le sostituzioni hanno posizioni
+- `pcap_to_text(engine, path, cfg, profile_opts, custom='', ignore='', cancel=None, progress=None, tsha…)` (righe 5307-5312) Pcap/pcapng -> report testuale gia' anonimizzato (mappatura condivisa con il resto del programma).
 
 ### `anonymizer/batch.py` — Elaborazione di un'intera cartella: scansione, anonimizzazione file per file, stima dei tempi
 
 ~172 righe · dipende da: `constants`, `pcap_defs`, `pcap_report`, `pcap_run`, `textio` · usato da: `gui_batch`, `gui_pcap`, `session_store`
 
-- costanti/variabili (righe 5310-5312): `BATCH_SUMMARY`, `BatchItem`, `PCAP_EXTS`
-- `fmt_dur(sec)` (righe 5315-5320) Secondi -> 'm:ss' oppure 'h:mm:ss'.
-- `fmt_size(n)` (righe 5323-5327)
-- `_looks_binary(path)` (righe 5330-5338)
-- `batch_scan(src, dst, recursive=True, exts='', include_pcap=True, cancel=None)` (righe 5341-5371) Elenca i file da elaborare. exts: estensioni separate da spazi/virgole (vuoto = tutti i file di testo).
-- `batch_dest(item, dst)` (righe 5374-5376)
-- **class `EtaMeter`** (righe 5379-5397) Velocita' media sugli ultimi secondi -> tempo residuo stimato.
+- costanti/variabili (righe 5314-5316): `BATCH_SUMMARY`, `BatchItem`, `PCAP_EXTS`
+- `fmt_dur(sec)` (righe 5319-5324) Secondi -> 'm:ss' oppure 'h:mm:ss'.
+- `fmt_size(n)` (righe 5327-5331)
+- `_looks_binary(path)` (righe 5334-5342)
+- `batch_scan(src, dst, recursive=True, exts='', include_pcap=True, cancel=None)` (righe 5345-5375) Elenca i file da elaborare. exts: estensioni separate da spazi/virgole (vuoto = tutti i file di testo).
+- `batch_dest(item, dst)` (righe 5378-5380)
+- **class `EtaMeter`** (righe 5383-5401) Velocita' media sugli ultimi secondi -> tempo residuo stimato.
   - metodi: __init__, update, snapshot
-- `batch_run(engine, items, dst, opts, custom='', ignore='', reset=False, pcap_cfg=None, tshark=None…)` (righe 5400-5469) Anonimizza i file in dst mantenendo la struttura delle cartelle (mappatura condivisa tra tutti i file).
-- `_rm(path)` (righe 5472-5476)
-- `batch_summary_text(results, skipped_binary, elapsed, src, dst)` (righe 5479-5499) Riepilogo SENZA dati originali: solo nomi di file e conteggi per categoria.
+- `batch_run(engine, items, dst, opts, custom='', ignore='', reset=False, pcap_cfg=None, tshark=None…)` (righe 5404-5473) Anonimizza i file in dst mantenendo la struttura delle cartelle (mappatura condivisa tra tutti i file).
+- `_rm(path)` (righe 5476-5480)
+- `batch_summary_text(results, skipped_binary, elapsed, src, dst)` (righe 5483-5503) Riepilogo SENZA dati originali: solo nomi di file e conteggi per categoria.
 
 ### `anonymizer/gui_theme.py` — GUI: tema, stile ttk, barra a gradiente
 
 ~108 righe · dipende da: `compat`, `constants` · usato da: `gui_app`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`
 
-- costanti/variabili (righe 5641-5641): `tkfont`
-- `apply_theme(root)` (righe 5643-5730) Stile unico per tutta l'applicazione (ttk 'clam' ritoccato).
-- `gradient_strip(parent, height=4, c1=None, c2=None)` (righe 5732-5750) Sottile barra sfumata indaco -> turchese.
+- costanti/variabili (righe 5645-5645): `tkfont`
+- `apply_theme(root)` (righe 5647-5734) Stile unico per tutta l'applicazione (ttk 'clam' ritoccato).
+- `gradient_strip(parent, height=4, c1=None, c2=None)` (righe 5736-5754) Sottile barra sfumata indaco -> turchese.
 
 ### `anonymizer/gui_review.py` — GUI: finestra di revisione prima/dopo per file grandi (ReviewWindow)
 
 ~324 righe · dipende da: `compat`, `constants`, `gui_theme`, `textio` · usato da: `gui_app`
 
-- **class `ReviewWindow`** (righe 5754-6077) Revisione prima/dopo a pagine: originale e anonimizzato affiancati, con tutte le
+- **class `ReviewWindow`** (righe 5758-6081) Revisione prima/dopo a pagine: originale e anonimizzato affiancati, con tutte le
   - metodi: __init__, _build, _pane, _yview, _xview, _wheel, load, _fill, _click, _popup, _add, _visible, select, _candidates, step, goto, find
 
 ### `anonymizer/gui_dialogs.py` — GUI: dialoghi di verifica finale e di import elenchi
 
 ~200 righe · dipende da: `compat`, `constants`, `gui_theme`, `terms` · usato da: `gui_app`
 
-- **class `VerifyDialog`** (righe 6081-6173) Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun.
+- **class `VerifyDialog`** (righe 6085-6177) Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun.
   - metodi: __init__, _sel, _add, _rerun, _proceed
-- **class `ImportListDialog`** (righe 6176-6282) Anteprima e opzioni per importare un elenco (CSV/TXT) nei termini del profilo.
+- **class `ImportListDialog`** (righe 6180-6286) Anteprima e opzioni per importare un elenco (CSV/TXT) nei termini del profilo.
   - metodi: __init__, _refill, _column, _terms, _update, _ok
 
 ### `anonymizer/gui_pcap.py` — GUI: finestra PCAP (originale/anonimizzato affiancati, profilo, regole, liste)
 
-~1,139 righe · dipende da: `batch`, `compat`, `config`, `constants`, `faker`, `gui_theme`, `pcap_defs`, `pcap_report`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `session`, `session_store`, `terms`, `textio` · usato da: `gui_app`
+~1,273 righe · dipende da: `batch`, `compat`, `config`, `constants`, `faker`, `gui_theme`, `pcap_defs`, `pcap_report`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `session`, `session_store`, `terms`, `textio` · usato da: `gui_app`
 
-- `open_folder(path)` (righe 6286-6295)
-- `session_state_interactive(app, parent, path)` (righe 6297-6325) Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida.
-- **class `SessionsWindow`** (righe 6327-6546) Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina.
+- `open_folder(path)` (righe 6290-6299)
+- `session_state_interactive(app, parent, path)` (righe 6301-6329) Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida.
+- **class `SessionsWindow`** (righe 6331-6550) Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina.
   - metodi: __init__, _enc_toggled, refresh, _sel, load, merge, restore_with, rename, delete, import_file, save_current, reset_current
-- **class `RestoreWindow`** (righe 6548-6792) Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
+- **class `RestoreWindow`** (righe 6552-6796) Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
   - metodi: __init__, _fill_maps, pick_file, _warn_dups, _faker, run_text, open_text, copy, save, run_file, pick_in, pick_out, _log, run_folder
-- **class `PcapWindow`** (righe 6795-7429) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
-  - metodi: __init__, _prof_data, _pcfg, _store, _params, _on_profile, refresh_profiles, _load_profile, _build_rules, _build_lists, _focus_sync, _set_list, _list_edited, _schedule, _show_cov, _yview, _wheel, _word_at, _popup, _add, _click, _cfg, _push, _auto, _small, _ts_changed, detect_zeek, pc_zeek_mode, _zeek_shown, pull_zeek, browse_ts, detect_ts, open_pcap, regenerate, _done_task, _done, _highlight, _text, copy, save …
+- **class `PcapWindow`** (righe 6799-7567) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
+  - metodi: __init__, _build_card, _card_clear, _file_summary, _card_idle, _card_running, _card_tick, _card_hide, _cancel_load, start, _prof_data, _pcfg, _store, _params, _on_profile, refresh_profiles, _load_profile, _build_rules, _build_lists, _focus_sync, _set_list, _list_edited, _schedule, _show_cov, _yview, _wheel, _word_at, _popup, _add, _click, _cfg, _push, _auto, _small, _ts_changed, detect_zeek, pc_zeek_mode, _zeek_shown, pull_zeek, browse_ts …
 
 ### `anonymizer/gui_batch.py` — GUI: finestra «Cartella» (anonimizza tutti i file di una directory con barra e stima dei tempi)
 
 ~537 righe · dipende da: `batch`, `compat`, `config`, `constants`, `gui_theme`, `pcap_defs`, `pcap_tshark`, `textio` · usato da: `gui_app`
 
-- **class `BatchWindow`** (righe 7431-7967) 
+- **class `BatchWindow`** (righe 7569-8105) 
   - metodi: __init__, _pdata, _store, _on_profile, _build_rules_tab, _opt_changed, _build_words_tab, _list_key, _list_edited, _build_pcap_tab, _open_pcap_win, _pcap_changed, _load_profile, pick_src, pick_dst, _focus_sync, _rescan_later, _scan, _params, start, cancel, _poll, _show_detail, nfiles, _finish, open_out, _close
 
 ### `anonymizer/gui_app.py` — GUI: finestra principale (classe App)
 
 ~1,391 righe · dipende da: `compat`, `config`, `constants`, `engine`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`, `gui_theme`, `patterns`, `pcap_defs`, `session`, `session_store`, `terms`, `textio` · usato da: `app_main`
 
-- **class `App`** (righe 7972-9362) 
+- **class `App`** (righe 8110-9500) 
   - metodi: __init__, _mono, _text, _build, _build_number_options, _int, num_opts, apply_num_config, _item_at, _ctx_value, _show_ctx, _popup, _popup_out, _ctx_add, add_to_list, _commit_lists, import_list, _tag_offsets, mark, unmark, _set_all, _defaults, current_settings, load_settings, config_dict, _write_config, _init_profiles, _refresh_profiles, _is_dirty, _update_dirty_label, _poll_dirty, _confirm_leave, _activate, on_profile_selected, save_profile, _ask_name, new_profile, rename_profile, delete_profile, discard_changes …
 
 ### `anonymizer/app_main.py` — Punto d'ingresso: riga di comando (--cli, --pcap) e avvio della GUI
 
 ~148 righe · dipende da: `compat`, `config`, `engine`, `faker`, `gui_app`, `pcap_defs`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `session`, `session_store`, `textio` · usato da: —
 
-- `main()` (righe 9366-9511)
+- `main()` (righe 9504-9649)
 
 ---
 

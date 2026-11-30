@@ -88,11 +88,12 @@ class _EitherSet:
         return bool(self.a is not None and self.a.is_set()) or self.b.is_set()
 
 
-def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
+def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
     """Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola."""
     cfg = sanitize_pcap(cfg)
     notes = []
     prog = progress or (lambda f: None)
+    ph = phase or (lambda t: None)
     use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
     if cfg["engine"] == "tshark" and not tshark:
         notes.append("tshark non trovato: uso il lettore interno.")
@@ -117,9 +118,11 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
     tot = 0.9 if (use_ts or zr) else 0.85
     a_w = 0.55 if use_ts else (0.7 if zr else 1.0)
     try:
+        ph("Lettura dei pacchetti (lettore interno)" + (" · Zeek in parallelo" if zr is not None else ""))
         an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * a_w * tot))
         ts = None
         if use_ts:
+            ph("tshark: estrazione dei campi dei protocolli" + (" · Zeek in parallelo" if zr is not None else ""))
             ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog((a_w + f * (1 - a_w) * 0.8) * tot),
                             notes)
     except BaseException:
@@ -128,6 +131,7 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
     zk = None
     if zth is not None:
         t_wait = time.time()
+        ph("Zeek: analisi in corso")
         while zth.is_alive():                        # attesa visibile: la barra avanza lentamente
             zth.join(0.4)
             if cancel is not None and cancel.is_set():

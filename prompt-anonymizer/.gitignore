@@ -3,6 +3,7 @@ __pycache__/
 .build_venv/
 build/
 dist/
+sessioni/
 *.spec
 prompt_anonymizer_config.json
 *.session

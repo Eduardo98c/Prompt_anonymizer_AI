@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from .batch import fmt_size
 from .compat import ScrolledText, filedialog, messagebox, simpledialog, tk, ttk
 from .config import sanitize_profile
@@ -19,7 +20,7 @@ from .pcap_defs import PCAP_AUTO_PKTS, PCAP_CHOICES, PCAP_COVERED, PCAP_FIELD_LA
 from .pcap_report import coverage_lines, coverage_state
 from .pcap_run import pcap_key, pcap_load, pcap_render
 from .pcap_tshark import find_tshark
-from .pcap_zeek import ZEEK_IMAGE, zeek_probe, zeek_pull_image, zeek_status_text
+from .pcap_zeek import ZEEK_IMAGE, find_zeek, zeek_probe, zeek_pull_image, zeek_status_text
 from .session import SessionError, session_info, session_is_encrypted, session_loads
 from .session_store import SESSION_KINDS, restore_file, restore_folder, session_default_label, session_list, session_unique_path, session_write, sessions_dir
 from .terms import format_terms, merge_lines
@@ -567,6 +568,8 @@ if tk is not None:
             bar = ttk.Frame(self, padding=(10, 8))
             bar.pack(fill="x")
             ttk.Button(bar, text="📂 Apri pcap/pcapng…", style="Accent.TButton", command=self.open_pcap).pack(side="left")
+            self.start_btn = ttk.Button(bar, text="▶ Avvia", style="Accent.TButton", command=self.start)
+            self.start_btn.pack(side="left", padx=(6, 0))
             ttk.Button(bar, text="↻ Rigenera", command=lambda: self.regenerate()).pack(side="left", padx=6)
             ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
@@ -677,6 +680,117 @@ if tk is not None:
                     t.bind(ev, lambda e, i=len(self.texts): self._popup(i, e))
                 self.texts.append(t)
             self.orig, self.out = self.texts
+            self._build_card(right)
+            self._pfrac, self._pphase, self._pt0 = 0.0, "", 0.0
+            self._card_idle()
+
+        # -- schermata di avvio / avanzamento (sopra i due pannelli) ---------------------------
+        def _build_card(self, parent):
+            self.card = tk.Frame(parent, bg=THEME["bg"])
+            self.card.place(relx=0, rely=0, relwidth=1, relheight=1)
+            inner = tk.Frame(self.card, bg=THEME["bg"])
+            inner.place(relx=0.5, rely=0.42, anchor="center")
+            self.card_title = ttk.Label(inner, text="", style="Title.TLabel", wraplength=560, justify="center")
+            self.card_title.pack(pady=(0, 6))
+            self.card_info = ttk.Label(inner, text="", style="Muted.TLabel", wraplength=560, justify="center")
+            self.card_info.pack(pady=(0, 12))
+            self.card_bar = ttk.Progressbar(inner, mode="determinate", length=460, maximum=100)
+            self.card_phase = ttk.Label(inner, text="", wraplength=560, justify="center")
+            self.card_time = ttk.Label(inner, text="", style="Muted.TLabel")
+            self.card_go = ttk.Button(inner, text="▶ Avvia", style="Accent.TButton", command=self.start)
+            self.card_open = ttk.Button(inner, text="📂 Apri pcap/pcapng…", command=self.open_pcap)
+            self.card_cancel = ttk.Button(inner, text="Annulla", command=self._cancel_load)
+            self._card_widgets = (self.card_bar, self.card_phase, self.card_time, self.card_go, self.card_open,
+                                  self.card_cancel)
+
+        def _card_clear(self):
+            for w in self._card_widgets:
+                w.pack_forget()
+            self.card.lift()
+
+        def _file_summary(self):
+            """Riepilogo di cosa verra' fatto con il file scelto e le impostazioni correnti."""
+            cfg = self._cfg()
+            try:
+                mb = os.path.getsize(self.path) / 1e6
+            except OSError:
+                mb = 0
+            exe = find_tshark(self.app.tshark_path)
+            eng = {"internal": "lettore interno", "tshark": "tshark" if exe else "lettore interno (tshark non trovato)",
+                   "auto": "tshark + lettore interno" if exe else "lettore interno (tshark non trovato)"}[cfg["engine"]]
+            lines = [f"{mb:,.1f} MB  ·  motore: {eng}  ·  dettaglio: {dict(PCAP_CHOICES['detail'])[cfg['detail']].split(' (')[0]}"]
+            if cfg.get("zeek", "off") != "off":
+                zr, why = find_zeek(cfg["zeek"])
+                lines.append("Zeek: " + (zr.label if zr else f"non disponibile ({why[:90]})"))
+            if mb > 100:
+                lines.append("File grande: puo' richiedere diversi minuti. Puoi cambiare le impostazioni a sinistra "
+                             "prima di avviare.")
+            else:
+                lines.append("Puoi cambiare le impostazioni a sinistra prima di avviare.")
+            return "\n".join(lines)
+
+        def _card_idle(self):
+            """Nessun elaborazione in corso: invita ad aprire un file o ad avviare."""
+            self._card_clear()
+            self._loading_card = False
+            if not self.path:
+                self.card_title.configure(text="Apri una cattura")
+                self.card_info.configure(text="Scegli un file .pcap, .pcapng o .cap. L'elaborazione parte solo "
+                                              "quando premi «Avvia».")
+                self.card_open.pack(pady=4)
+                self.start_btn.configure(state="disabled")
+            else:
+                self.card_title.configure(text=os.path.basename(self.path))
+                self.card_info.configure(text=self._file_summary())
+                self.card_go.pack(pady=4)
+                self.card_open.pack(pady=2)
+                self.start_btn.configure(state="normal")
+
+        def _card_running(self, title):
+            self._card_clear()
+            self._loading_card = True
+            self._pfrac, self._pphase, self._pt0 = 0.0, "Avvio…", time.time()
+            self.status.set(f"{title}… (puoi annullare dalla schermata di avanzamento)")
+            self.card_title.configure(text=title)
+            self.card_info.configure(text=os.path.basename(self.path or ""))
+            self.card_bar.configure(value=0)
+            self.card_bar.pack(pady=(0, 8))
+            self.card_phase.pack()
+            self.card_time.pack(pady=(2, 8))
+            self.card_cancel.pack()
+            self.start_btn.configure(state="disabled")
+            self._card_tick()
+
+        def _card_tick(self):
+            if not self._loading_card:
+                return
+            try:
+                el = time.time() - self._pt0
+                f = max(0.0, min(1.0, self._pfrac))
+                self.card_bar.configure(value=f * 100)
+                self.card_phase.configure(text=self._pphase)
+                self.card_time.configure(text=f"{f * 100:.0f}%  ·  trascorso {int(el // 60)}:{int(el % 60):02d}")
+                self.after(200, self._card_tick)
+            except tk.TclError:
+                pass
+
+        def _card_hide(self):
+            self._loading_card = False
+            self.card.lower()
+            self.start_btn.configure(state="normal" if self.path else "disabled")
+
+        def _cancel_load(self):
+            ev = getattr(self.app, "cancel_ev", None)
+            if ev is not None:
+                ev.set()
+            self._pphase = "Annullamento…"
+
+        def start(self):
+            """Avvia (o riavvia) la lettura del file scelto."""
+            if not self.path:
+                self.open_pcap()
+                return
+            self.regenerate(reload=True)
 
 
         # -- profilo scelto in questa finestra
@@ -960,6 +1074,8 @@ if tk is not None:
             if self._loading:
                 return
             self._store("pcap", self._cfg())
+            if self.path and self.loaded is None and not self._loading_card:
+                self._card_idle()                # il riepilogo (motore, Zeek, dettaglio) segue le impostazioni
             if self.loaded is not None:          # ricalcolo dal testo gia' letto, senza toccare il file
                 if self._after is not None:
                     self.after_cancel(self._after)
@@ -1041,8 +1157,13 @@ if tk is not None:
                 filetypes=[("Catture", "*.pcap *.pcapng *.cap"), ("Tutti i file", "*.*")])
             if p:
                 self.path = p
+                self.loaded = None
+                self.result = None
                 self.file_lbl.configure(text=os.path.basename(p))
-                self.regenerate()
+                for t in self.texts:
+                    t.delete("1.0", "end")
+                self._card_idle()
+                self.status.set("Pronto: controlla le impostazioni e premi «Avvia».")
 
         def regenerate(self, reload=False):
             app = self.app
@@ -1072,15 +1193,29 @@ if tk is not None:
                 return
 
             def func(progress, cancel):
-                loaded = self.loaded if cached else pcap_load(path, cfg, cancel, lambda f: progress(f * 0.9), exe)
-                return loaded, pcap_render(engine, loaded, path, cfg, opts, custom, ignore, cancel, progress)
+                def prog(f):
+                    self._pfrac = f
+                    progress(f)
+
+                def phase(t):
+                    self._pphase = t
+                loaded = self.loaded if cached else pcap_load(path, cfg, cancel, lambda f: prog(f * 0.9), exe, phase)
+                phase("Anonimizzazione e costruzione del report")
+                return loaded, pcap_render(engine, loaded, path, cfg, opts, custom, ignore, cancel,
+                                           lambda f: prog(0.9 + 0.1 * f))
+            self._card_running("Analizzo il pcap" if not cached else "Rigenero il report")
             app._run_task("Analizzo il pcap" if not cached else "Rigenero il report", func,
                           self._done_task, determinate=True)
 
         def _done_task(self, val, err):
             if err is not None:
                 self._done(None, err)
+                if self.loaded is None:
+                    self._card_idle()               # annullato o in errore: si puo' riprovare con «Avvia»
+                else:
+                    self._card_hide()
                 return
+            self._card_hide()
             fresh = self.loaded is not val[0]
             self.loaded = val[0]
             self._done(val[1], None)

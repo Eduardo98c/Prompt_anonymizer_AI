@@ -14,7 +14,7 @@ Tutto il codice che segue un marcatore (fino al successivo) finisce in quel modu
 Per aggiungere una funzionalita' nuova: inserisci un marcatore prima del suo codice.
 
 Uso:
-    python split_project.py                     # legge prompt_anonymizer.py, scrive in ./prompt-anonymizer
+    python split_project.py                     # legge il sorgente unico e scrive nella radice del repository (nessuna sottocartella)
     python split_project.py --check             # in piu' verifica che la versione spezzata funzioni
     python split_project.py -s altro.py -o out  # sorgente / cartella di uscita diversi
 Solo libreria standard.
@@ -378,8 +378,8 @@ def readme(info, lvl, src_path, notes_text, out_name):
     sha = hashlib.sha256(info["src"].encode("utf-8")).hexdigest()[:12]
     nlines = len(info["lines"])
     L = []
-    L.append("# Prompt Anonymizer — struttura del progetto\n")
-    L.append(f"> README **generato automaticamente** da `split_project.py` — non modificarlo a mano.\n"
+    L.append("# Prompt Anonymizer — architettura e mappa dei moduli\n")
+    L.append(f"> File **generato automaticamente** da `split_project.py` — non modificarlo a mano.\n"
              f"> Sorgente: `{os.path.basename(src_path)}` ({nlines:,} righe, sha256 `{sha}`) · "
              f"generato il {datetime.date.today().isoformat()}\n")
     L.append("## Come riprendere il lavoro (anche con un'altra AI)\n")
@@ -387,15 +387,15 @@ def readme(info, lvl, src_path, notes_text, out_name):
              "(**sorgente di verita'**, quello che si modifica) e la versione spezzata in `anonymizer/` (generata, "
              "una funzionalita' per file, comoda da leggere/passare a un'AI).\n"
              "2. Dopo ogni modifica al file unico (`tools/prompt_anonymizer.py`): `python tools/split_project.py --check` "
-             "rigenera il pacchetto, questo README e verifica che la versione spezzata funzioni.\n"
-             "3. Per far lavorare un'AI su una funzionalita': fornisci questo README + il modulo interessato + i moduli "
+             "rigenera il pacchetto, questo file e verifica che la versione spezzata funzioni.\n"
+             "3. Per far lavorare un'AI su una funzionalita': fornisci questo file + il modulo interessato + i moduli "
              "da cui dipende (vedi «Dipende da»). Le modifiche vanno poi riportate nel file unico "
              "(i marcatori `# @module:` decidono in quale modulo finisce ogni blocco).\n"
              "4. Le note di progetto (decisioni, limiti, test, cronologia) sono in fondo.\n")
     L.append("## Struttura del repository\n")
     L.append("```\n"
              f"{out_name}/\n"
-             f"├── README.md                    # questo file (generato)\n"
+             f"├── README.md                    # presentazione per GitHub (scritto a mano)\n"
              f"├── {LAUNCHER}        # avvio del programma\n"
              f"├── {PKG}/                  # il programma, un modulo per funzionalita'\n"
              + "".join(f"│   ├── {m}.py\n" for m in order) +
@@ -403,6 +403,7 @@ def readme(info, lvl, src_path, notes_text, out_name):
              f"├── build_exe.bat / build_exe.sh # crea l'eseguibile con PyInstaller\n"
              f"├── requirements-optional.txt    # dipendenze opzionali (spaCy)\n"
              f"├── tests_data/                  # catture pcap sintetiche + generatore\n"
+             f"├── docs/ARCHITECTURE.md         # questo file (generato)\n"
              f"├── docs/PROJECT_NOTES.md        # note di progetto (a mano)\n"
              f"└── tools/                       # sorgente unico + script che rigenera tutto\n"
              f"    ├── prompt_anonymizer.py\n"
@@ -480,8 +481,9 @@ def write_all(info, lvl, src_path, out_dir, notes_path):
     repo_extras(src_path, out_dir, notes_path)
     notes = open(notes_path, encoding="utf-8").read() if os.path.exists(notes_path) else \
         "## Note di progetto\n\n(PROJECT_NOTES.md non trovato)\n"
-    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(
-        readme(info, lvl, src_path, notes, os.path.basename(out_dir.rstrip("/\\")) or "split"))
+    os.makedirs(os.path.join(out_dir, "docs"), exist_ok=True)
+    open(os.path.join(out_dir, "docs", "ARCHITECTURE.md"), "w", encoding="utf-8").write(
+        readme(info, lvl, src_path, notes, os.path.basename(out_dir.rstrip("/\\")) or REPO_NAME))
 
 
 GITIGNORE = """__pycache__/
@@ -490,8 +492,14 @@ GITIGNORE = """__pycache__/
 build/
 dist/
 *.spec
+# dati dell'utente: la mappatura contiene i valori ORIGINALI, non va mai pubblicata
+sessioni/
 prompt_anonymizer_config.json
 *.session
+# ambienti virtuali
+venv/
+.venv/
+env/
 .DS_Store
 """
 
@@ -525,13 +533,32 @@ def repo_extras(src_path, out_dir, notes_path):
                     os.chmod(dp, 0o755)
                 except OSError:
                     pass
+    for cand in (os.path.join(HERE, "README_GITHUB.md"),):          # README per gli utenti (scritto a mano)
+        if os.path.exists(cand):
+            _copy(cand, os.path.join(out_dir, "README.md"))
+    for d in (os.path.join(HERE, "docs_assets"),):                 # immagini del README
+        if os.path.isdir(d):
+            for fn in os.listdir(d):
+                _copy(os.path.join(d, fn), os.path.join(out_dir, "docs", fn))
     td = next((d for d in (os.path.join(HERE, "tests_data"), os.path.join(os.path.dirname(HERE), "tests_data"))
                if os.path.isdir(d)), None)
     if td:
         for fn in os.listdir(td):
             _copy(os.path.join(td, fn), os.path.join(out_dir, "tests_data", fn))
+    cd = next((d for d in (os.path.join(HERE, "corpus"), os.path.join(os.path.dirname(HERE), "tests_data", "corpus"))
+               if os.path.isdir(d)), None)
+    if cd:                                                          # corpus per l'audit PCAP (si rigenera con corpus_gen.py)
+        for fn in os.listdir(cd):
+            _copy(os.path.join(cd, fn), os.path.join(out_dir, "tests_data", "corpus", fn))
     _copy(notes_path, os.path.join(out_dir, "docs", "PROJECT_NOTES.md"))
+    if os.path.exists(os.path.join(HERE, "PCAP_AUDIT.md")):
+        _copy(os.path.join(HERE, "PCAP_AUDIT.md"), os.path.join(out_dir, "docs", "PCAP_AUDIT.md"))
     _copy(src_path, os.path.join(out_dir, "tools", "prompt_anonymizer.py"))
+    ta = next((d for d in (os.path.join(HERE, "tools_audit"), HERE) if os.path.exists(os.path.join(d, "pcap_audit.py"))), None)
+    if ta:                                                          # banco di prova PCAP: corpus sintetico + audit
+        for fn in ("pcap_audit.py", "corpus_gen.py"):
+            if os.path.exists(os.path.join(ta, fn)):
+                _copy(os.path.join(ta, fn), os.path.join(out_dir, "tools", fn))
     _copy(os.path.abspath(__file__), os.path.join(out_dir, "tools", "split_project.py"))
 
 
@@ -579,11 +606,15 @@ def check(src_path, out_dir):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-s", "--source", default=os.path.join(HERE, "prompt_anonymizer.py"))
     inside = os.path.basename(HERE) == "tools"        # lanciato dalla cartella tools/ del repository
-    ap.add_argument("-o", "--out", default=os.path.dirname(HERE) if inside else os.path.join(HERE, REPO_NAME))
-    ap.add_argument("-n", "--notes", default=os.path.join(os.path.dirname(HERE), "docs", "PROJECT_NOTES.md")
-                    if inside else os.path.join(HERE, "PROJECT_NOTES.md"))
+    root = os.path.dirname(HERE) if inside else HERE  # radice del repository: i file si scrivono QUI, senza sottocartelle
+    src_default = next((c for c in (os.path.join(HERE, "prompt_anonymizer.py"),
+                                    os.path.join(root, "tools", "prompt_anonymizer.py")) if os.path.exists(c)),
+                       os.path.join(HERE, "prompt_anonymizer.py"))
+    ap.add_argument("-s", "--source", default=src_default)
+    ap.add_argument("-o", "--out", default=root, help="cartella di uscita (default: la radice del repository)")
+    ap.add_argument("-n", "--notes", default=os.path.join(root, "docs", "PROJECT_NOTES.md")
+                    if os.path.exists(os.path.join(root, "docs", "PROJECT_NOTES.md")) else os.path.join(HERE, "PROJECT_NOTES.md"))
     ap.add_argument("--check", action="store_true", help="verifica che la versione spezzata funzioni")
     args = ap.parse_args()
     info = build(args.source)
@@ -593,7 +624,7 @@ def main():
     for w in info["warnings"]:
         print("attenzione:", w)
     print(f"Generati {len(info['order'])} moduli in {os.path.join(args.out, PKG)} "
-          f"({len(info['lines']):,} righe sorgente) + README.md")
+          f"({len(info['lines']):,} righe sorgente) + docs/ARCHITECTURE.md")
     if args.check:
         sys.exit(0 if check(os.path.abspath(args.source), os.path.abspath(args.out)) else 1)
 

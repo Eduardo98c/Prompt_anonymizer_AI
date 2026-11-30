@@ -6,6 +6,7 @@ Modifica il file unico e rigenera con:  python split_project.py"""
 
 import os
 import sys
+import zipfile
 from .compat import tk
 from .config import default_config, get_profile, load_config
 from .engine import Anonymizer
@@ -14,6 +15,7 @@ from .pcap_defs import PcapError
 from .pcap_run import pcap_to_text
 from .pcap_tshark import find_tshark
 from .pcap_zeek import zeek_pull_image, zeek_status_text
+from .restore_docs import DOC_EXTS, RESTORE_NOTES
 from .session import SessionError, session_is_encrypted, session_loads
 from .session_store import SESSION_KINDS, restore_file, restore_folder, session_list
 from .textio import open_text_source, text_blocks
@@ -82,10 +84,15 @@ def main():
                 if out_path:
                     n = restore_file(fk, src, out_path, not no_num)
                     print(f"Ripristinati {n} valori in {out_path}", file=sys.stderr)
+                    for note in RESTORE_NOTES:
+                        print(f"Avviso: {note}", file=sys.stderr)
+                elif os.path.splitext(src)[1].lower() in DOC_EXTS:
+                    print("Per Word/Excel/PowerPoint/OpenDocument/PDF indica il file di uscita con -o.", file=sys.stderr)
+                    sys.exit(2)
                 else:
                     blocks, _e, _b, _er = open_text_source(src)
                     sys.stdout.buffer.write(fk.restore("".join(b for b, _f in blocks), not no_num).encode("utf-8", "replace"))
-        except OSError as e:
+        except (OSError, ValueError, zipfile.BadZipFile) as e:
             print(f"Errore: {e}", file=sys.stderr)
             sys.exit(1)
         return
@@ -169,4 +176,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()                 # exe di PyInstaller: i processi figli ripartono da qui
     main()

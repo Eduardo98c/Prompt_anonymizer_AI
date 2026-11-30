@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from collections import Counter, namedtuple
+from .checks import _EitherSet, trie_regex
 from .constants import DEFAULT_OPTS
 from .patterns import RE_IPV4
 from .pcap_analyzer import PcapAnalyzer, is_safe_host, is_special_ip, is_special_mac
@@ -60,7 +61,7 @@ def pcap_engine_opts(cfg, profile_opts):
     o["num"] = profile_opts.get("num")
     o.update(pcap_rules(cfg, profile_opts))
     o.update(mac=cfg["mac"], ip=cfg["ip"], ip_mask=cfg["ip"], hosts=cfg["hosts"], keep_known_hosts=cfg["keep_known"],
-             secrets=cfg["auth"], kv=cfg["auth"], urlcred=cfg["auth"], entropy=cfg["auth"])
+             secrets=cfg["auth"], kv=cfg["auth"], urlcred=cfg["auth"])
     return o
 
 
@@ -77,15 +78,6 @@ def pcap_key(path, cfg, tshark):
         sig = None
     use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
     return (os.path.abspath(path), sig, cfg["detail"], use_ts, cfg.get("zeek", "off"))
-
-
-class _EitherSet:
-    """Evento 'annulla' che scatta se lo e' uno dei due."""
-    def __init__(self, a, b):
-        self.a, self.b = a, b
-
-    def is_set(self):
-        return bool(self.a is not None and self.a.is_set()) or self.b.is_set()
 
 
 def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
@@ -116,17 +108,42 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
         zth = threading.Thread(target=_run_zeek, daemon=True)
         zth.start()
     tot = 0.9 if (use_ts or zr) else 0.85
-    a_w = 0.55 if use_ts else (0.7 if zr else 1.0)
+    # il lettore interno e tshark lavorano insieme: tshark e' un altro processo (e, per le catture grandi, ne lancia piu' d'uno)
+    a_w = 0.3 if use_ts else (0.7 if zr else 1.0)
+    pa_, pb_ = [0.0], [0.0]
+    pbox = {}
+
+    def _mix():
+        prog(tot * (a_w * pa_[0] + (1 - a_w) * pb_[0] if use_ts else a_w * pa_[0]))
+    tsbox, tsth = {}, None
+    if use_ts:
+        def _run_ts():
+            try:
+                tn = []
+                tsbox["ts"] = run_tshark(use_ts, path, None, cfg, _EitherSet(cancel, zstop),
+                                         lambda f: (pb_.__setitem__(0, f), _mix()), tn)
+                tsbox["notes"] = tn
+            except BaseException as e:
+                tsbox["err"] = e
+        tsth = threading.Thread(target=_run_ts, daemon=True)
+        tsth.start()
     try:
-        ph("Lettura dei pacchetti (lettore interno)" + (" · Zeek in parallelo" if zr is not None else ""))
-        an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * a_w * tot))
+        ph("Lettura dei pacchetti (lettore interno)" + (" · tshark in parallelo" if use_ts else "") +
+           (" · Zeek in parallelo" if zr is not None else ""))
+        an = pcap_analyze(path, cfg, cancel, lambda f: (pa_.__setitem__(0, f), _mix()))
         ts = None
-        if use_ts:
+        if tsth is not None:
             ph("tshark: estrazione dei campi dei protocolli" + (" · Zeek in parallelo" if zr is not None else ""))
-            ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog((a_w + f * (1 - a_w) * 0.8) * tot),
-                            notes)
+            while tsth.is_alive():
+                tsth.join(0.3)
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+            if "err" in tsbox:
+                raise tsbox["err"]
+            ts = tsbox.get("ts")
+            notes.extend(tsbox.get("notes", []))
     except BaseException:
-        zstop.set()                                  # un errore (o l'annullamento) ferma anche Zeek
+        zstop.set()                                  # un errore (o l'annullamento) ferma anche Zeek e tshark
         raise
     zk = None
     if zth is not None:
@@ -161,27 +178,6 @@ def _alias_labels(val, cat):
         if len(loc) >= 5 and re.search(r"[-_.\d]", loc):
             out.add(loc)
     return out
-
-
-def trie_regex(words):
-    """Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
-    (una alternation piatta con migliaia di voci e' quadratica)."""
-    trie = {}
-    for w in words:
-        node = trie
-        for ch in w.lower():
-            node = node.setdefault(ch, {})
-        node[""] = True
-
-    def build(node):
-        end = "" in node
-        alts = [re.escape(ch) + build(sub) for ch, sub in sorted(node.items()) if ch != ""]
-        if not alts:
-            return ""
-        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
-        return "(?:" + body + ")?" if end else body
-
-    return build(trie)
 
 
 def learned_pass(secs, cfg):

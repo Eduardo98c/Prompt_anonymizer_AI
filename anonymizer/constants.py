@@ -17,7 +17,7 @@ GROUP = {
     "host": "net", "secret": "secret", "cf": "id", "piva": "id", "date": "date",
     "time": "date", "num": "num",
     "iban": "fin", "card": "fin", "uuid": "code", "hash": "code", "code": "code",
-    "sqlstr": "sql",
+    "sqlstr": "sql", "b64": "secret", "hexblob": "secret",
 }
 
 
@@ -70,6 +70,8 @@ OPTIONS = [
     ("dates_years", "Anni isolati (1950-2049)", False),
     ("numbers", "Numeri (opzioni qui sotto)", False),
     ("entropy", "Stringhe ad alta entropia (token ignoti)", True),
+    ("blobs", "Dati codificati/cifrati: base64, base64url, blocchi esadecimali, fingerprint (TLS, cookie, ticket…)", True),
+    ("blob_decode", "  ↳ decodifica il base64 testuale e anonimizza anche il contenuto (Basic auth, JSON, XML…)", True),
     ("codes", "Codici alfanumerici MAIUSCOLI (es. AB12CD34)", True),
     ("paths", "Username nei percorsi (C:\\Users\\x, /home/x)", True),
 ]
@@ -77,7 +79,7 @@ OPTIONS = [
 
 # Priorita' (numero basso = vince in caso di sovrapposizione)
 P = dict(custom=0, pem=1, token=2, conn=3, kv=4, email=5, iban=6, cf=7, piva=8, card=9,
-         ip=10, mac=10, phone=11, address=12, host=13, ids=14, entropy=15, code=16,
+         ip=10, mac=10, phone=11, address=12, host=13, ids=14, blob=14, entropy=15, code=16,
          names=17, spacy=18, sqlstr=19, date=11, num=20)
 
 

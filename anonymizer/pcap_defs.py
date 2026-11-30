@@ -22,7 +22,7 @@ PCAP_DEFAULTS = {
 
 
 # regole gia' coperte dai campi PCAP (non si ripetono nella scheda «Regole»)
-PCAP_COVERED = {"ip", "ip_mask", "mac", "hosts", "keep_known_hosts", "secrets", "kv", "urlcred", "entropy",
+PCAP_COVERED = {"ip", "ip_mask", "mac", "hosts", "keep_known_hosts", "secrets", "kv", "urlcred",
                 "placeholders"}
 
 

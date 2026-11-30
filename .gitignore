@@ -1,4 +1,15 @@
+__pycache__/
+*.pyc
+.build_venv/
+build/
+dist/
+*.spec
+# dati dell'utente: la mappatura contiene i valori ORIGINALI, non va mai pubblicata
+sessioni/
 prompt_anonymizer_config.json
-prompt-anonymizer/prompt_anonymizer_config.json
+*.session
+# ambienti virtuali
 venv/
 .venv/
+env/
+.DS_Store

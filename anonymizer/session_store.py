@@ -9,6 +9,7 @@ import re
 import time
 from .batch import BATCH_SUMMARY, PCAP_EXTS, _looks_binary
 from .config import config_path
+from .restore_docs import DOC_EXTS, OFFICE_EXTS, RESTORE_NOTES, restore_office, restore_pdf
 from .session import SESSION_FORMAT, SessionError, session_dumps, session_info, session_loads
 from .textio import Cancelled, chunk_stream, open_text_source
 
@@ -136,7 +137,14 @@ def _is_session_file(path):
 
 
 def restore_file(faker, src, dst, numbers=True, cancel=None, progress=None):
-    """Ripristina i dati originali in un file di testo (risposta dell'AI). Restituisce il numero di valori reinseriti."""
+    """Ripristina i dati originali in un file (risposta dell'AI): testo, Word/Excel/PowerPoint/OpenDocument (formato
+    mantenuto) o PDF. Restituisce il numero di valori reinseriti."""
+    ext = os.path.splitext(src)[1].lower()
+    del RESTORE_NOTES[:]
+    if ext in OFFICE_EXTS:
+        return restore_office(faker, src, dst, numbers, cancel, progress)
+    if ext == ".pdf":
+        return restore_pdf(faker, src, dst, numbers, cancel, progress)
     blocks, enc, bom, errors = open_text_source(src)
     stats = [0]
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
@@ -177,7 +185,9 @@ def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
         if cancel is not None and cancel.is_set():
             raise Cancelled()
         low = os.path.basename(f).lower()
-        if low in skip_names or os.path.splitext(low)[1] in PCAP_EXTS or _looks_binary(f) or _is_session_file(f):
+        is_doc = os.path.splitext(low)[1] in DOC_EXTS
+        if low in skip_names or os.path.splitext(low)[1] in PCAP_EXTS or (not is_doc and _looks_binary(f)) or \
+                _is_session_file(f):
             res.append((rel, "saltato", "non e' un file di testo" if low not in skip_names else "file del programma"))
             done += size
             continue
@@ -186,6 +196,8 @@ def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
             n = restore_file(faker, f, os.path.join(dst, rel), numbers, cancel,
                              (lambda fr, b=base, s=size: progress and progress((b + s * fr) / total)))
             res.append((rel, "ok", n))
+            for note in RESTORE_NOTES:
+                res.append((rel, "avviso", note))
         except Cancelled:
             raise
         except (OSError, ValueError) as e:

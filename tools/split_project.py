@@ -14,7 +14,7 @@ Tutto il codice che segue un marcatore (fino al successivo) finisce in quel modu
 Per aggiungere una funzionalita' nuova: inserisci un marcatore prima del suo codice.
 
 Uso:
-    python split_project.py                     # legge prompt_anonymizer.py, scrive in ./prompt-anonymizer
+    python split_project.py                     # legge il sorgente unico e scrive nella radice del repository (nessuna sottocartella)
     python split_project.py --check             # in piu' verifica che la versione spezzata funzioni
     python split_project.py -s altro.py -o out  # sorgente / cartella di uscita diversi
 Solo libreria standard.
@@ -492,8 +492,14 @@ GITIGNORE = """__pycache__/
 build/
 dist/
 *.spec
+# dati dell'utente: la mappatura contiene i valori ORIGINALI, non va mai pubblicata
+sessioni/
 prompt_anonymizer_config.json
 *.session
+# ambienti virtuali
+venv/
+.venv/
+env/
 .DS_Store
 """
 
@@ -600,11 +606,15 @@ def check(src_path, out_dir):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-s", "--source", default=os.path.join(HERE, "prompt_anonymizer.py"))
     inside = os.path.basename(HERE) == "tools"        # lanciato dalla cartella tools/ del repository
-    ap.add_argument("-o", "--out", default=os.path.dirname(HERE) if inside else os.path.join(HERE, REPO_NAME))
-    ap.add_argument("-n", "--notes", default=os.path.join(os.path.dirname(HERE), "docs", "PROJECT_NOTES.md")
-                    if inside else os.path.join(HERE, "PROJECT_NOTES.md"))
+    root = os.path.dirname(HERE) if inside else HERE  # radice del repository: i file si scrivono QUI, senza sottocartelle
+    src_default = next((c for c in (os.path.join(HERE, "prompt_anonymizer.py"),
+                                    os.path.join(root, "tools", "prompt_anonymizer.py")) if os.path.exists(c)),
+                       os.path.join(HERE, "prompt_anonymizer.py"))
+    ap.add_argument("-s", "--source", default=src_default)
+    ap.add_argument("-o", "--out", default=root, help="cartella di uscita (default: la radice del repository)")
+    ap.add_argument("-n", "--notes", default=os.path.join(root, "docs", "PROJECT_NOTES.md")
+                    if os.path.exists(os.path.join(root, "docs", "PROJECT_NOTES.md")) else os.path.join(HERE, "PROJECT_NOTES.md"))
     ap.add_argument("--check", action="store_true", help="verifica che la versione spezzata funzioni")
     args = ap.parse_args()
     info = build(args.source)

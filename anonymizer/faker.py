@@ -10,7 +10,7 @@ import re
 import string
 import uuid
 from collections import Counter
-from .checks import _iban_num, cf_check, luhn_check_digit
+from .checks import _iban_num, cf_check, luhn_check_digit, trie_regex
 from .data_names import FAKE_CITIES, FAKE_FIRST, FAKE_LAST, FAKE_STREETS, PARTICLES, STOP, TOKEN_PREFIXES
 from .patterns import DEFAULT_NUM, MONTHS, MONTH_LOOKUP, RE_IPV4, RE_WORD
 from .textio import LIGHT_TEXT
@@ -92,7 +92,7 @@ PH_LABEL = {
     "iban": "IBAN", "card": "CARTA", "uuid": "UUID", "hash": "HASH", "address": "INDIRIZZO",
     "city": "CITTA", "zip": "CAP", "host": "HOST", "user": "UTENTE", "org": "AZIENDA",
     "custom": "ENTITA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
-    "secret": "SEGRETO", "code": "CODICE",
+    "secret": "SEGRETO", "code": "CODICE", "b64": "BLOB", "hexblob": "BLOB",
 }
 
 
@@ -295,22 +295,35 @@ class Faker:
             self.ipused.setdefault(k, set()).update(v)
         return added, conflicts
 
-    def restore(self, text, numbers=True, stats=None):
-        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
-        fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
-        if not fakes:
-            return text
-        tl = text.lower()
-        if len(fakes) * max(1, len(tl)) < 10_000_000_000:
-            # con mappature enormi (file grandi) provo solo i falsi che compaiono nel testo
-            fakes = [f for f in fakes if f in tl]
+    def restore_spans(self, text, numbers=True):
+        """[(inizio, fine, originale)] non sovrapposti: dove nel testo ci sono falsi e con cosa sostituirli."""
+        key = (len(self.reverse), len(self.glued), bool(numbers))
+        cache = getattr(self, "_rs_cache", None)
+        if cache is None or cache[0] != key:
+            fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
             if not fakes:
-                return text
-        fakes.sort(key=len, reverse=True)
+                self._rs_cache = (key, [])
+                return []
+            plain = [f for f in fakes if f not in self.glued]
+            glued = [f for f in fakes if f in self.glued]
+            pats = []
+            # Un falso numerico NON va ripristinato dentro a un altro numero (es. "3" in "3.14"),
+            # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
+            # per quelli (self.glued) il lookahead sui decimali non si applica.
+            # Alberi di prefissi (ricerca lineare nel testo anche con decine di migliaia di falsi);
+            # i falsi molto lunghi (blob) restano fuori dall'albero, per non annidare migliaia di livelli.
+            for group, tail in ((plain, r"(?![\w])(?![.,]\d)"), (glued, r"(?![\w])")):
+                short = [f for f in group if len(f) <= 100]
+                longf = sorted((f for f in group if len(f) > 100), key=len, reverse=True)
+                alts = ([trie_regex(short)] if short else []) + [re.escape(f) for f in longf]
+                if alts:
+                    pats.append(re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")" + tail, re.I))
+            self._rs_cache = cache = (key, pats)
+        pats = cache[1]
+        if not pats:
+            return []
 
         def rep(m):
-            if stats is not None:
-                stats[0] += 1
             orig, cat = self.reverse[m.group().lower()]
             if cat == "name" and not m.group().startswith("["):
                 g = m.group()
@@ -319,26 +332,30 @@ class Faker:
                 if g.islower():
                     return orig.lower()
             return orig
-        # Un falso numerico NON va ripristinato dentro a un altro numero (es. "3" in "3.14"),
-        # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
-        # per quelli (self.glued) il lookahead sui decimali non si applica.
-        # Con mappature enormi la regex unica sarebbe lentissima da compilare: a gruppi.
         hits = []
-        for k in range(0, len(fakes), 3000):
-            alts = [re.escape(f) + (r"(?![\w])" if f in self.glued else r"(?![\w])(?![.,]\d)")
-                    for f in fakes[k:k + 3000]]
-            pat = re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")", re.I)
-            hits.extend(pat.finditer(text))          # tutti sul testo di partenza: un valore ripristinato
-        if not hits:                                 # non puo' essere riletto come falso di un altro gruppo
-            return text
+        for pat in pats:
+            hits.extend(pat.finditer(text))
         hits.sort(key=lambda m: (m.start(), -(m.end() - m.start())))
         out, pos = [], 0
         for m in hits:
             if m.start() < pos:
                 continue
-            out.append(text[pos:m.start()])
-            out.append(rep(m))
+            out.append((m.start(), m.end(), rep(m)))
             pos = m.end()
+        return out
+
+    def restore(self, text, numbers=True, stats=None):
+        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
+        spans = self.restore_spans(text, numbers)
+        if not spans:
+            return text
+        if stats is not None:
+            stats[0] += len(spans)
+        out, pos = [], 0
+        for a, b, r in spans:
+            out.append(text[pos:a])
+            out.append(r)
+            pos = b
         out.append(text[pos:])
         return "".join(out)
 
@@ -715,6 +732,8 @@ class Faker:
             return f"ENTITA_{n[cat]:02d}"
         if cat == "sqlstr":
             return f"valore_{n[cat]:03d}"
-        if cat in ("secret", "code"):
+        if cat == "hexblob":
+            return self._unique(lambda: self._rand_like(orig, hexmode=True))
+        if cat in ("secret", "code", "b64"):
             return self._unique(lambda: self.fake_like(orig))
         return self._unique(lambda: self.fake_like(orig))

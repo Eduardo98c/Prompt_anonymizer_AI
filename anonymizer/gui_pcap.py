@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from .batch import fmt_size
 from .compat import ScrolledText, filedialog, messagebox, simpledialog, tk, ttk
 from .config import sanitize_profile
@@ -21,6 +22,7 @@ from .pcap_report import coverage_lines, coverage_state
 from .pcap_run import pcap_key, pcap_load, pcap_render
 from .pcap_tshark import find_tshark
 from .pcap_zeek import ZEEK_IMAGE, find_zeek, zeek_probe, zeek_pull_image, zeek_status_text
+from .restore_docs import DOC_EXTS, RESTORE_NOTES
 from .session import SessionError, session_info, session_is_encrypted, session_loads
 from .session_store import SESSION_KINDS, restore_file, restore_folder, session_default_label, session_list, session_unique_path, session_write, sessions_dir
 from .terms import format_terms, merge_lines
@@ -299,6 +301,9 @@ if tk is not None:
         """Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
         oppure con una sessione salvata."""
         CURRENT = "Mappatura attuale"
+        FILETYPES = [("Testo, Word, Excel, PowerPoint, OpenDocument, PDF",
+                      "*.txt *.md *.csv *.json *.log *.docx *.xlsx *.pptx *.odt *.ods *.odp *.pdf"),
+                     ("Tutti i file", "*.*")]
 
         def __init__(self, app, session_path=None):
             super().__init__(app)
@@ -331,13 +336,18 @@ if tk is not None:
             nb.add(t1, text="Testo o file")
             nb.add(t2, text="Cartella")
             # -- testo
+            ttk.Label(t1, style="Muted.TLabel", wraplength=940, justify="left", text=(
+                "Incolla qui il testo della risposta dell'AI, oppure apri un file: i documenti Word, Excel, PowerPoint, "
+                "OpenDocument (.docx .xlsx .pptx .odt .ods .odp) e i PDF vengono ripristinati restando nello stesso "
+                "formato e vengono salvati come nuovo file. Nei PDF il testo viene sostituito sul posto: se il font "
+                "non ha tutti i caratteri la riga usa Helvetica; meglio chiedere all'AI un .docx/.xlsx.")).pack(anchor="w", pady=(0, 4))
             ttk.Label(t1, text="Incolla qui la risposta dell'AI (con i dati finti):").pack(anchor="w")
             self.src = ScrolledText(t1, wrap="word", height=8, font=app._mono(), undo=True)
             self.src.pack(fill="both", expand=True)
             rb = ttk.Frame(t1)
             rb.pack(fill="x", pady=4)
             ttk.Button(rb, text="⟲ Ripristina", style="Accent.TButton", command=self.run_text).pack(side="left")
-            ttk.Button(rb, text="Apri file…", command=self.open_text).pack(side="left", padx=6)
+            ttk.Button(rb, text="Apri file (testo, Word, Excel, PDF…)…", command=self.open_text).pack(side="left", padx=6)
             ttk.Button(rb, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(rb, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(rb, text="Ripristina un file e salva…", command=self.run_file).pack(side="left", padx=6)
@@ -346,8 +356,8 @@ if tk is not None:
             self.dst.pack(fill="both", expand=True)
             # -- cartella
             ttk.Label(t2, style="Muted.TLabel", wraplength=900, justify="left", text=(
-                "Ripristina tutti i file di testo di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…), "
-                "mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
+                "Ripristina tutti i file di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…, documenti "
+                "Word/Excel/PowerPoint/OpenDocument e PDF restano nello stesso formato), mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
                 "cartella.")).pack(anchor="w", pady=(0, 6))
             self.in_var, self.out_var = tk.StringVar(), tk.StringVar()
             for lab, var, cmd in (("Cartella con le risposte dell'AI", self.in_var, self.pick_in),
@@ -441,8 +451,11 @@ if tk is not None:
                             "Nessun valore da ripristinare: la mappatura scelta e' quella giusta per questa risposta?")
 
         def open_text(self):
-            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI")
+            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI", filetypes=self.FILETYPES)
             if not p:
+                return
+            if os.path.splitext(p)[1].lower() in DOC_EXTS:
+                self._restore_doc(p)
                 return
             try:
                 blocks, _e, _b, _er = open_text_source(p)
@@ -469,9 +482,17 @@ if tk is not None:
             f = self._faker()
             if f is None:
                 return
-            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI")
+            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI", filetypes=self.FILETYPES)
             if not p:
                 return
+            self._restore_doc(p, f)
+
+        def _restore_doc(self, p, f=None):
+            """Ripristina un file (anche Word/Excel/PDF) e lo salva con lo stesso formato."""
+            if f is None:
+                f = self._faker()
+                if f is None:
+                    return
             base, ext = os.path.splitext(p)
             q = filedialog.asksaveasfilename(parent=self, title="Salva il file ripristinato",
                                              initialfile=os.path.basename(base) + "_ripristinato" + ext)
@@ -480,12 +501,18 @@ if tk is not None:
             if os.path.abspath(q) == os.path.abspath(p):
                 messagebox.showerror("Ripristino", "Scegli un file di destinazione diverso dall'originale.", parent=self)
                 return
+            self.status.set("Ripristino in corso…")
+            self.update_idletasks()
             try:
                 n = restore_file(f, p, q, self.nums.get())
-            except (OSError, ValueError) as e:
-                messagebox.showerror("Ripristino", str(e), parent=self)
+            except (OSError, ValueError, zipfile.BadZipFile) as e:
+                messagebox.showerror("Ripristino", f"Non riesco a ripristinare il file: {e}", parent=self)
                 return
-            self.status.set(f"{n:,} valori originali reinseriti → {q}")
+            notes = list(RESTORE_NOTES)
+            self.status.set(f"{n:,} valori originali reinseriti → {q}" +
+                            ("" if n else " — nessun valore trovato: mappatura sbagliata?"))
+            if notes:
+                messagebox.showwarning("Ripristino", "\n\n".join(notes), parent=self)
 
         # -- cartella
         def pick_in(self):

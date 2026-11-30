@@ -5,10 +5,7 @@ un'intelligenza artificiale, sostituendo i dati sensibili con **dati falsi coere
 l'AI risponde, un clic rimette i valori reali. Tutto avviene **in locale**: il programma non usa la rete e usa solo
 la libreria standard di Python.
 
-![Anonimizzazione di un testo](prompt-anonymizer/docs/Schermata_anonimizzatore_principale.png)
-![Mappatura testo originale e anonimizzato](prompt-anonymizer/docs/mappatura.png)
-
-
+![Anonimizzazione di un testo](docs/screenshot-testo.png)
 
 ## Cosa fa
 
@@ -30,7 +27,24 @@ la libreria standard di Python.
 | **File grandi** | elaborazione a blocchi (20–30 MB senza bloccare la finestra), revisione prima/dopo, salvataggio su file |
 | **Profili** | insiemi di regole con liste personalizzate (`word:`, `name:`, `regex:`, valori da non toccare), import da CSV/TXT |
 | **Verifica finale** | controllo dei residui sospetti prima di copiare o salvare |
+| **Cartelle** | pulsante **🗂 Cartella…**: anonimizza tutti i file di una directory (anche sottocartelle) in una cartella di output con la stessa struttura; barra di avanzamento, **stima del tempo residuo**, velocità e stato di ogni file; mappatura condivisa tra i file |
 | **PCAP** | trasforma una cattura in un **report testuale anonimizzato** adatto all'AI (vedi sotto) |
+
+### Anonimizzare un'intera cartella
+
+Dal pulsante **🗂 Cartella…** scegli la cartella di origine e quella di output (proposta: `<origine>_anonimizzato`).
+
+Dalla stessa finestra puoi scegliere il **profilo** e modificarne al volo regole, parole e impostazioni PCAP
+(livello di dettaglio, motore, tempi, campi): le schede salvano subito nel profilo. Per ogni pcap la colonna
+**Copertura pcap** e la riga di dettaglio mostrano quanto del file originale (pacchetti, flussi, DNS, HTTP, TLS…)
+è finito nel report e quanto pesa rispetto alla cattura.
+I file di testo vengono anonimizzati mantenendo l'alberatura; i `.pcap/.pcapng` diventano report `.pcap.txt`; i file
+binari vengono saltati e riportati nel riepilogo (`_riepilogo_anonimizzazione.txt`, che non contiene dati originali).
+Puoi limitare le estensioni, scegliere il profilo di regole, sovrascrivere i file già presenti, verificare ogni file
+prodotto e annullare in qualsiasi momento (i file già completati restano). Lo stesso originale diventa lo stesso
+falso in tutti i file, quindi la mappatura salvata ripristina qualunque risposta dell'AI.
+
+![Anonimizzazione di una cartella](docs/screenshot-cartella.png)
 
 ### Sezione PCAP
 
@@ -41,10 +55,45 @@ anonimizzati. Originale e anonimizzato sono affiancati e evidenziati; cambiando 
 senza rileggere il file. Quattro livelli di dettaglio, da «Compatto» a «Molto dettagliato». Se Wireshark è
 installato, `tshark` arricchisce le righe dei pacchetti; altrimenti funziona il lettore interno.
 
-![Sezione PCAP](prompt-anonymizer/docs/Anonimizzatore_pcap.png)
-
+![Sezione PCAP](docs/screenshot-pcap.png)
 
 > Il pcap originale non viene riscritto: l'output è testo, pensato per essere incollato in una chat o allegato.
+
+### Sessioni di mappatura e ripristino delle risposte dell'AI
+Dopo ogni PCAP e ogni cartella il programma salva la mappatura (originale ↔ falso) nella **libreria di sessioni**
+(cartella `sessioni/` accanto alla configurazione), anche con **password** (la sessione cifrata si copia pure accanto
+all'output della cartella; in chiaro resta solo nella libreria). Da qualsiasi finestra (principale, PCAP, Cartella):
+
+- **🗂 Sessioni…**: elenco con tipo, data, numero di voci; carica (sostituisce), **unisci** alla mappatura attuale
+  (i conflitti restano come nella mappatura attuale e vengono segnalati), rinomina, elimina, importa da file,
+  salva la mappatura attuale, azzera.
+- **⟲ Ripristina AI…**: incolla (o apri) la risposta dell'AI e riottieni i dati originali, oppure ripristina **una
+  cartella intera** di risposte (struttura mantenuta, file originali intatti). Si puo' usare la mappatura attuale
+  oppure **una qualsiasi sessione salvata senza sostituire quella in uso**.
+- **Prestazioni**: sui PCAP grandi il lettore interno e tshark lavorano insieme, e tshark elabora la cattura divisa in blocchi
+  su piu' processi (fino a 6, un core resta libero); con piu' core le passate accessorie (gerarchia protocolli, expert)
+  coprono piu' pacchetti. Sui testi grandi il rilevamento gira su processi paralleli mentre la sostituzione resta in
+  ordine (stessa mappatura coerente). Il ripristino usa una ricerca ad albero lineare nel testo (decine di migliaia di
+  falsi senza rallentare). Si puo' disattivare il parallelismo con la variabile d'ambiente `PA_NO_POOL=1`.
+- **Dati codificati e cifrati**: oltre a «Stringhe ad alta entropia» (token ignoti, ora attivabile da sola anche nei PCAP),
+  la regola «Dati codificati/cifrati» trova base64/base64url (anche senza `=`), blocchi esadecimali lunghi e fingerprint
+  `AA:BB:…` (cookie, ticket di sessione TLS, seriali/impronte di certificati, payload cifrati stampati come testo). Con
+  «decodifica il base64 testuale» un blob che contiene testo (JSON, XML, `utente:password` di Basic auth) viene anonimizzato
+  *dentro* e ricodificato; il ripristino lo riporta all'originale. Identificatori, percorsi e nomi di cipher suite restano intatti.
+- **Documenti dell'AI (Word, Excel, PowerPoint, OpenDocument, PDF)**: se ti fai produrre un report, puoi aprirlo in
+  «Ripristina AI…» (o metterlo nella cartella) e ottieni **lo stesso file con i valori originali**. `.docx/.xlsx/.pptx/
+  .odt/.ods/.odp`: cambia solo il testo, stili, tabelle e immagini restano identici (anche se un valore e' spezzato su piu'
+  formattazioni). `.pdf`: il testo viene sostituito sul posto con un aggiornamento incrementale; se il font incorporato
+  non ha tutti i caratteri la riga usa Helvetica (avviso mostrato); non funziona su PDF protetti o con testo in immagini.
+  Per un risultato perfetto chiedi all'AI un .docx/.xlsx.
+- Riga di comando: `--sessions` (elenco), `--restore FILE|CARTELLA --session SESSIONE.json [-o OUT] [--no-numbers]`
+  (password: variabile `PA_SESSION_PASSWORD` oppure richiesta).
+
+### Zeek (facoltativo) per i PCAP
+Oltre a tshark si puo' aggiungere **Zeek** (log di connessioni, DNS, HTTP, TLS, file, `notice`/`weird`). Il programma
+rileva da solo: installazione locale, **WSL** (Windows) o **container Docker** (`zeek/zeek`, con pulsante per scaricare
+l'immagine); se nessuno e' disponibile lo dice e il report resta quello normale. Impostazione «Zeek» nella scheda
+Campi (PCAP o Cartella) o `--pcap file.pcap --zeek auto|native|wsl|docker`; `--zeek-status`, `--zeek-pull`.
 
 ## Requisiti e avvio
 
@@ -118,4 +167,9 @@ di `anonymizer/`: modifica il file unico e rigenera. Per contribuire con un'AI, 
 
 ## Licenza
 
-Questo progetto è distribuito sotto la licenza **Apache License 2.0**. Consulta il file [LICENSE](LICENSE) per i dettagli completi.
+Da definire: aggiungi un file `LICENSE` prima di rendere pubblico il repository.
+
+
+## Misurare la qualità dell'anonimizzazione PCAP
+`tools/pcap_audit.py` confronta il report con tshark e con un corpus di catture con segreti noti (leak, informazioni
+tecniche conservate, problemi di rete segnalati, coerenza delle sottoreti). Vedi [docs/PCAP_AUDIT.md](docs/PCAP_AUDIT.md).

@@ -81,6 +81,18 @@ RE_HASH = re.compile(r"(?<![0-9A-Za-z])(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-
 RE_ENTROPY = re.compile(r"(?<![\w+=.\-])[A-Za-z0-9_\-+=]{20,}(?![\w+=\-])")
 
 
+RE_B64 = re.compile(r"(?<![A-Za-z0-9+/_=\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_=\-])")
+
+
+RE_BASIC = re.compile(r"\b(?:Basic|Negotiate|NTLM)\s+([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])", re.I)
+
+
+RE_HEXBLOB = re.compile(r"(?<![0-9A-Za-z])(?:[0-9a-fA-F]{2}){16,}(?![0-9A-Za-z])")
+
+
+RE_HEXCOLON = re.compile(r"(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{2}[:\-]){15,}[0-9A-Fa-f]{2}(?![0-9A-Za-z:])")
+
+
 RE_CODE1 = re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{7,24}\b")
 
 

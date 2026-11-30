@@ -102,6 +102,29 @@
   cifrari TLS + JA3, `RE_JOINED_NAME` (nome_cognome), ignore-list rispettata dai valori marcati.
 
 
+## Prestazioni / parallelismo
+- `pcap_load`: lettore interno e `run_tshark` in thread paralleli. `run_tshark` -> `pcap_split_plan` (indici dei pacchetti,
+  pcap e pcapng) + `_run_tshark_parts` (un tshark per blocco, file temporanei, selezione righe identica alla versione a processo
+  singolo, `frame.time_epoch` ricondotto a tempo relativo); fallback a `_run_tshark_single` (file < 24 MB, 1-2 core, disco
+  insufficiente, pcapng a piu' sezioni). `SIDE_PASS_PACKETS` dipende dai core.
+- `Anonymizer.process`: dal 3o blocco, `detect_pool()` (ProcessPool 'spawn', `_detect_worker`) fa solo `_detect`; `run(pre=...)`
+  applica la sostituzione in ordine. `PA_NO_POOL=1` lo disattiva; `multiprocessing.freeze_support()` in `__main__` per l'exe.
+- `Faker.restore_spans`: regex ad albero di prefissi (`trie_regex`, in cache per dimensione mappa) invece di gruppi da 3000.
+  Test: `cmp.py` (single vs parallelo), `t_pool.py`, `t_rs.py`.
+
+## Dati codificati/cifrati
+- Opzioni `blobs` e `blob_decode`: `RE_B64/RE_BASIC/RE_HEXBLOB/RE_HEXCOLON`, `b64_plausible` (scarta camelCase, percorsi,
+  snake/kebab-case, cipher suite), `b64_decode_text`, `Anonymizer._fake_b64` (ricorsione max 3, blob intero in mappatura).
+  `entropy` non e' piu' legata a «Credenziali» nei PCAP: compare tra le regole. Test: `t_blob.py`.
+
+## Ripristino di documenti (Office/OpenDocument/PDF)
+- Modulo `restore_docs`: `restore_office` (zip di XML, modifica a regex dei nodi di testo, join dei run per paragrafo con
+  `_restore_runs`, celle numeriche xlsx, nodi ODF) e `restore_pdf` (scansione oggetti `_PdfDoc`, ObjStm, ToUnicode,
+  filtri Flate/ASCII85/ASCIIHex; testo unito per blocco BT..ET e ridistribuito; font senza i caratteri -> fallback
+  Helvetica `/PAFH` aggiunto alle risorse; scrittura come aggiornamento incrementale con xref classica). `RESTORE_NOTES`
+  contiene gli avvisi (GUI: messagebox / log cartella «avviso»; CLI: «Avviso:»). Test: `t_docs.py`, `t_pdf.py`, `gui_restdoc.py`.
+- Limiti noti: PDF cifrati, testo in immagini/font senza ToUnicode, grassetto perso sulle righe in fallback.
+
 ## Sessioni, ripristino e Zeek (ultima iterazione)
 - Moduli: `session_store` (libreria `sessioni/`, `session_autosave`, `session_list`, `restore_file/restore_folder`,
   `session_info`), metadati in `session_dumps(meta=)` (origine solo dentro la parte cifrata), `Faker.merge_state`,

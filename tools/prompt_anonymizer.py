@@ -27,6 +27,7 @@ Uso:
 Dipendenze: solo libreria standard. Opzionale: spaCy per un riconoscimento
 nomi piu' robusto (pip install spacy && python -m spacy download it_core_news_sm).
 """
+import atexit
 import base64
 import bisect
 from array import array
@@ -40,6 +41,7 @@ import importlib
 import ipaddress
 import json
 import math
+import mmap
 import os
 import queue
 import random
@@ -56,6 +58,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 import zlib
 from collections import Counter, namedtuple
 # @module: compat | Import opzionali (Tkinter) con fallback: senza Tk il motore resta usabile da riga di comando
@@ -153,9 +156,82 @@ TOKEN_PREFIXES = ("sk-ant-", "sk-proj-", "sk_live_", "sk_test_", "pk_live_", "pk
 # Utilita'
 # ----------------------------------------------------------------------------
 
+def _cpus():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def trie_regex(words):
+    """Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
+    (una alternation piatta con migliaia di voci e' quadratica)."""
+    trie = {}
+    for w in words:
+        node = trie
+        for ch in w.lower():
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def build(node):
+        end = "" in node
+        alts = [re.escape(ch) + build(sub) for ch, sub in sorted(node.items()) if ch != ""]
+        if not alts:
+            return ""
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return "(?:" + body + ")?" if end else body
+
+    return build(trie)
+
+
+class _EitherSet:
+    """Evento 'annulla' che scatta se lo e' uno dei due."""
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def is_set(self):
+        return bool(self.a is not None and self.a.is_set()) or self.b.is_set()
+
+
 def shannon(s):
     c, n = Counter(s), len(s)
     return -sum(v / n * math.log2(v / n) for v in c.values())
+
+
+def b64_plausible(v):
+    """True se v (gia' trovato da RE_B64) sembra davvero un blob base64/base64url e non un identificatore o un percorso."""
+    core = v.rstrip("=")
+    n = len(core)
+    up, lo, dg = any(c.isupper() for c in core), any(c.islower() for c in core), any(c.isdigit() for c in core)
+    sym = "+" in v or v.endswith("=")
+    if not ((dg and (up or lo)) or (up and lo and sym)):
+        return False                                    # camelCase / parole / numeri puri
+    if "/" in core and not ("+" in core or v.endswith("=")):
+        if any(p.isalpha() and p.islower() and len(p) >= 3 for p in core.split("/")):
+            return False                                # percorso
+    parts = [p for p in re.split(r"[_\-]", core) if p]
+    if len(parts) >= 3 and sum(1 for p in parts if re.fullmatch(r"[A-Za-z]{3,}|[A-Z]{2,}\d{1,4}|[a-z]{2,}\d{1,3}", p)) * 2 >= len(parts):
+        return False                                    # snake_case / kebab-case / cipher suite (TLS_AES_128_GCM_SHA256)
+    if re.fullmatch(r"\d{4}[-_]?\d{2}[-_]?\d{2}.*", core) and not (up and lo):
+        return False
+    return shannon(core) >= (3.7 if n < 32 else 4.0)
+
+
+def b64_decode_text(v):
+    """Se v e' base64 (anche url-safe, anche senza '=') di un testo leggibile restituisce (testo, urlsafe, padding), altrimenti None."""
+    core = v.rstrip("=")
+    urlsafe = ("-" in core or "_" in core)
+    if urlsafe and ("+" in core or "/" in core):
+        return None
+    pad = len(v) - len(core)
+    try:
+        raw = base64.b64decode(core + "=" * (-len(core) % 4), altchars=b"-_" if urlsafe else None, validate=True)
+        txt = raw.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if len(txt) < 4 or sum(1 for c in txt if c.isprintable() or c in "\r\n\t") < 0.95 * len(txt):
+        return None
+    return txt, urlsafe, pad
 
 
 def luhn_ok(digits):
@@ -217,7 +293,7 @@ GROUP = {
     "host": "net", "secret": "secret", "cf": "id", "piva": "id", "date": "date",
     "time": "date", "num": "num",
     "iban": "fin", "card": "fin", "uuid": "code", "hash": "code", "code": "code",
-    "sqlstr": "sql",
+    "sqlstr": "sql", "b64": "secret", "hexblob": "secret",
 }
 GROUP_LABEL = {
     "name": "Nomi", "contact": "Contatti/indirizzi", "net": "Rete", "secret": "Segreti",
@@ -264,13 +340,15 @@ OPTIONS = [
     ("dates_years", "Anni isolati (1950-2049)", False),
     ("numbers", "Numeri (opzioni qui sotto)", False),
     ("entropy", "Stringhe ad alta entropia (token ignoti)", True),
+    ("blobs", "Dati codificati/cifrati: base64, base64url, blocchi esadecimali, fingerprint (TLS, cookie, ticket…)", True),
+    ("blob_decode", "  ↳ decodifica il base64 testuale e anonimizza anche il contenuto (Basic auth, JSON, XML…)", True),
     ("codes", "Codici alfanumerici MAIUSCOLI (es. AB12CD34)", True),
     ("paths", "Username nei percorsi (C:\\Users\\x, /home/x)", True),
 ]
 
 # Priorita' (numero basso = vince in caso di sovrapposizione)
 P = dict(custom=0, pem=1, token=2, conn=3, kv=4, email=5, iban=6, cf=7, piva=8, card=9,
-         ip=10, mac=10, phone=11, address=12, host=13, ids=14, entropy=15, code=16,
+         ip=10, mac=10, phone=11, address=12, host=13, ids=14, blob=14, entropy=15, code=16,
          names=17, spacy=18, sqlstr=19, date=11, num=20)
 
 # Opzioni mostrate nella scheda "Date e numeri" invece che in "Rilevamento"
@@ -323,6 +401,10 @@ RE_ADDRESS = re.compile(
 RE_UUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
 RE_HASH = re.compile(r"(?<![0-9A-Za-z])(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})(?![0-9A-Za-z])")
 RE_ENTROPY = re.compile(r"(?<![\w+=.\-])[A-Za-z0-9_\-+=]{20,}(?![\w+=\-])")
+RE_B64 = re.compile(r"(?<![A-Za-z0-9+/_=\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_=\-])")
+RE_BASIC = re.compile(r"\b(?:Basic|Negotiate|NTLM)\s+([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])", re.I)
+RE_HEXBLOB = re.compile(r"(?<![0-9A-Za-z])(?:[0-9a-fA-F]{2}){16,}(?![0-9A-Za-z])")
+RE_HEXCOLON = re.compile(r"(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{2}[:\-]){15,}[0-9A-Fa-f]{2}(?![0-9A-Za-z:])")
 RE_CODE1 = re.compile(r"\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{7,24}\b")
 RE_CODE2 = re.compile(r"\b[A-Z]{2,6}[-_/]\d{3,12}\b")
 RE_PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
@@ -515,7 +597,7 @@ PH_LABEL = {
     "iban": "IBAN", "card": "CARTA", "uuid": "UUID", "hash": "HASH", "address": "INDIRIZZO",
     "city": "CITTA", "zip": "CAP", "host": "HOST", "user": "UTENTE", "org": "AZIENDA",
     "custom": "ENTITA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
-    "secret": "SEGRETO", "code": "CODICE",
+    "secret": "SEGRETO", "code": "CODICE", "b64": "BLOB", "hexblob": "BLOB",
 }
 
 
@@ -718,22 +800,35 @@ class Faker:
             self.ipused.setdefault(k, set()).update(v)
         return added, conflicts
 
-    def restore(self, text, numbers=True, stats=None):
-        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
-        fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
-        if not fakes:
-            return text
-        tl = text.lower()
-        if len(fakes) * max(1, len(tl)) < 10_000_000_000:
-            # con mappature enormi (file grandi) provo solo i falsi che compaiono nel testo
-            fakes = [f for f in fakes if f in tl]
+    def restore_spans(self, text, numbers=True):
+        """[(inizio, fine, originale)] non sovrapposti: dove nel testo ci sono falsi e con cosa sostituirli."""
+        key = (len(self.reverse), len(self.glued), bool(numbers))
+        cache = getattr(self, "_rs_cache", None)
+        if cache is None or cache[0] != key:
+            fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
             if not fakes:
-                return text
-        fakes.sort(key=len, reverse=True)
+                self._rs_cache = (key, [])
+                return []
+            plain = [f for f in fakes if f not in self.glued]
+            glued = [f for f in fakes if f in self.glued]
+            pats = []
+            # Un falso numerico NON va ripristinato dentro a un altro numero (es. "3" in "3.14"),
+            # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
+            # per quelli (self.glued) il lookahead sui decimali non si applica.
+            # Alberi di prefissi (ricerca lineare nel testo anche con decine di migliaia di falsi);
+            # i falsi molto lunghi (blob) restano fuori dall'albero, per non annidare migliaia di livelli.
+            for group, tail in ((plain, r"(?![\w])(?![.,]\d)"), (glued, r"(?![\w])")):
+                short = [f for f in group if len(f) <= 100]
+                longf = sorted((f for f in group if len(f) > 100), key=len, reverse=True)
+                alts = ([trie_regex(short)] if short else []) + [re.escape(f) for f in longf]
+                if alts:
+                    pats.append(re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")" + tail, re.I))
+            self._rs_cache = cache = (key, pats)
+        pats = cache[1]
+        if not pats:
+            return []
 
         def rep(m):
-            if stats is not None:
-                stats[0] += 1
             orig, cat = self.reverse[m.group().lower()]
             if cat == "name" and not m.group().startswith("["):
                 g = m.group()
@@ -742,26 +837,30 @@ class Faker:
                 if g.islower():
                     return orig.lower()
             return orig
-        # Un falso numerico NON va ripristinato dentro a un altro numero (es. "3" in "3.14"),
-        # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
-        # per quelli (self.glued) il lookahead sui decimali non si applica.
-        # Con mappature enormi la regex unica sarebbe lentissima da compilare: a gruppi.
         hits = []
-        for k in range(0, len(fakes), 3000):
-            alts = [re.escape(f) + (r"(?![\w])" if f in self.glued else r"(?![\w])(?![.,]\d)")
-                    for f in fakes[k:k + 3000]]
-            pat = re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")", re.I)
-            hits.extend(pat.finditer(text))          # tutti sul testo di partenza: un valore ripristinato
-        if not hits:                                 # non puo' essere riletto come falso di un altro gruppo
-            return text
+        for pat in pats:
+            hits.extend(pat.finditer(text))
         hits.sort(key=lambda m: (m.start(), -(m.end() - m.start())))
         out, pos = [], 0
         for m in hits:
             if m.start() < pos:
                 continue
-            out.append(text[pos:m.start()])
-            out.append(rep(m))
+            out.append((m.start(), m.end(), rep(m)))
             pos = m.end()
+        return out
+
+    def restore(self, text, numbers=True, stats=None):
+        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
+        spans = self.restore_spans(text, numbers)
+        if not spans:
+            return text
+        if stats is not None:
+            stats[0] += len(spans)
+        out, pos = [], 0
+        for a, b, r in spans:
+            out.append(text[pos:a])
+            out.append(r)
+            pos = b
         out.append(text[pos:])
         return "".join(out)
 
@@ -1138,7 +1237,9 @@ class Faker:
             return f"ENTITA_{n[cat]:02d}"
         if cat == "sqlstr":
             return f"valore_{n[cat]:03d}"
-        if cat in ("secret", "code"):
+        if cat == "hexblob":
+            return self._unique(lambda: self._rand_like(orig, hexmode=True))
+        if cat in ("secret", "code", "b64"):
             return self._unique(lambda: self.fake_like(orig))
         return self._unique(lambda: self.fake_like(orig))
 # @module: textio | Lettura/scrittura testo a blocchi per file grandi, indici delle modifiche, limiti di dimensione
@@ -1651,6 +1752,42 @@ def merge_lines(existing, new_lines):
 # @module: engine | Motore di anonimizzazione (classe Anonymizer): rilevamento, sostituzione, ripristino, verifica
 
 
+_POOL = {"pool": None, "n": 0}
+
+
+def pool_size():
+    """Processi per il rilevamento in parallelo: un core resta libero per la sostituzione (e per la GUI)."""
+    return max(0, min(6, _cpus() - 1))
+
+
+def detect_pool():
+    """Pool di processi (avvio 'spawn': sicuro con la GUI e con l'exe di PyInstaller) oppure None."""
+    n = pool_size()
+    if n < 2 or os.environ.get("PA_NO_POOL"):
+        return None
+    if _POOL["pool"] is not None:
+        return _POOL["pool"]
+    try:
+        import concurrent.futures as cf
+        import multiprocessing as mp
+        _POOL["pool"] = cf.ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn"))
+        atexit.register(lambda: _POOL["pool"] and _POOL["pool"].shutdown(wait=False, cancel_futures=True))
+        return _POOL["pool"]
+    except Exception:
+        return None
+
+
+_WORKER_ANON = []
+
+
+def _detect_worker(args):
+    """Eseguita in un processo figlio: solo rilevamento (nessuno stato condiviso)."""
+    text, opts, custom_lines = args
+    if not _WORKER_ANON:
+        _WORKER_ANON.append(Anonymizer())
+    return _WORKER_ANON[0]._detect(text, opts, custom_lines)
+
+
 class Anonymizer:
     def __init__(self):
         self.faker = Faker()
@@ -1819,6 +1956,15 @@ class Anonymizer:
                     continue
                 if shannon(v) >= 3.4:
                     add(m.start(), m.end(), "secret", P["entropy"])
+        if o.get("blobs"):
+            for m in RE_BASIC.finditer(text):
+                add(m.start(1), m.end(1), "b64", P["token"], "basic")
+            for m in RE_B64.finditer(text):
+                if b64_plausible(m.group()):
+                    add(m.start(), m.end(), "b64", P["blob"])
+            for rx in (RE_HEXBLOB, RE_HEXCOLON):
+                for m in rx.finditer(text):
+                    add(m.start(), m.end(), "hexblob", P["blob"])
         if o.get("codes"):
             for rx in (RE_CODE1, RE_CODE2):
                 for m in rx.finditer(text):
@@ -2050,7 +2196,7 @@ class Anonymizer:
 
     # -- API pubblica ----------------------------------------------------------
     def run(self, text, opts, custom="", ignore="", reset=False, scope=None, force=None,
-            protect=None, light=False):
+            protect=None, light=False, pre=None):
         """scope:   [(start, end)] -> il rilevamento automatico vale solo li' (resto intatto)
         force:   [(start, end)] -> queste parti vengono sempre sostituite
         protect: [(start, end)] -> queste parti non vengono mai toccate"""
@@ -2066,7 +2212,7 @@ class Anonymizer:
         self.faker.num_opts = {**DEFAULT_NUM, **(opts.get("num") or {})}
         self.faker.placeholders = bool(opts.get("placeholders"))
         ign = {w.strip().lower() for w in ignore.splitlines() if w.strip()}
-        ms = self._detect(text, opts, custom.splitlines())
+        ms = pre if pre is not None else self._detect(text, opts, custom.splitlines())
         ms = [m for m in ms if text[m.start:m.end].lower() not in ign]
 
         def merged(ranges):
@@ -2110,7 +2256,10 @@ class Anonymizer:
         pieces, items, pos, outlen = [], [], 0, 0
         for m in acc:
             orig = text[m.start:m.end]
-            fake = self.faker.fake(m.cat, orig)
+            if m.cat == "b64" and opts.get("blob_decode") and not self.faker.placeholders:
+                fake = self._fake_b64(orig, m.extra, opts, custom, ignore)
+            else:
+                fake = self.faker.fake(m.cat, orig)
             if m.cat == "num" and re.match(r"[.,]\d", text[m.end:m.end + 2]):
                 self.faker.glued.add(fake.lower())
             pieces.append(text[pos:m.start])
@@ -2125,6 +2274,39 @@ class Anonymizer:
     def restore(self, text, numbers=True, stats=None):
         return self.faker.restore(text, numbers, stats)
 
+    _b64_depth = 0
+
+    def _fake_b64(self, orig, extra, opts, custom, ignore):
+        """Falso per un blob base64: se contiene testo leggibile lo si anonimizza dentro e si ricodifica
+        (stessa variante e padding); il blob intero e' registrato nella mappatura, quindi il ripristino lo riporta all'originale."""
+        f = self.faker
+        key = ("b64", orig)
+        if key in f.map:
+            return f.map[key]
+        dec = b64_decode_text(orig) if self._b64_depth < 3 else None
+        if dec is None:
+            return f.fake("b64", orig)
+        txt, urlsafe, pad = dec
+        if extra == "basic" and ":" in txt:
+            u, pw = txt.split(":", 1)
+            new = f.fake("user", u) + ":" + f.fake("secret", pw)
+        else:
+            save = (f.text_l, f.text_nums)
+            self._b64_depth += 1
+            try:
+                new = self.run(txt, opts, custom, ignore, light=True).text
+            finally:
+                self._b64_depth -= 1
+                f.text_l, f.text_nums = save
+        if new == txt:
+            return orig                                  # contenuto innocuo: il blob resta com'e'
+        enc = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(new.encode("utf-8")).decode()
+        enc = enc if pad else enc.rstrip("=")
+        f.map[key] = enc
+        f.reverse[enc.lower()] = (orig, "b64")
+        f.rows.append(("b64", orig, enc))
+        return enc
+
     def merge_state(self, st):
         return self.faker.merge_state(st)
 
@@ -2136,19 +2318,63 @@ class Anonymizer:
         if reset:
             self.reset()
         counts = Counter()
-        for chunk, frac in chunk_stream(blocks):
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            res = self.run(chunk, opts, custom, ignore, light=True)
+        pool, pending, n_chunk = None, [], 0
+        det_opts = {k: v for k, v in opts.items()}
+        custom_lines = custom.splitlines()
+
+        def finish(chunk, frac, res):
             sink(res.text)
             if index is not None:
                 index.add_chunk(chunk, res)
             counts.update(it.cat for it in res.items)
             if progress:
                 progress(frac)
+
+        def drain(upto):
+            """Elabora, nell'ordine, i blocchi il cui rilevamento e' pronto (la sostituzione resta sequenziale)."""
+            nonlocal pool
+            while len(pending) > upto:
+                chunk, frac, fut = pending.pop(0)
+                pre = None
+                try:
+                    pre = fut.result()
+                except Cancelled:
+                    raise
+                except Exception:                      # pool rotto: si prosegue in un solo processo
+                    pool = None
+                    self._pool_off = True
+                finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True, pre=pre))
+        try:
+            for chunk, frac in chunk_stream(blocks):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                n_chunk += 1
+                if pool is None and n_chunk > 2 and not self._pool_off and not opts.get("spacy"):
+                    pool = detect_pool()
+                    self._pool_off = pool is None
+                if pool is not None:
+                    try:
+                        pending.append((chunk, frac, pool.submit(_detect_worker, (chunk, det_opts, custom_lines))))
+                    except Exception:
+                        pool = None
+                        self._pool_off = True
+                        drain(0)
+                        finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True))
+                        continue
+                    drain(max(1, pool_size() + 1))
+                else:
+                    drain(0)
+                    finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True))
+            drain(0)
+        except BaseException:
+            for _c, _f, fut in pending:
+                fut.cancel()
+            raise
         if progress:
             progress(1.0)
         return counts
+
+    _pool_off = False
 
 
     # -- verifica finale ---------------------------------------------------------
@@ -2401,7 +2627,14 @@ def _is_session_file(path):
 
 
 def restore_file(faker, src, dst, numbers=True, cancel=None, progress=None):
-    """Ripristina i dati originali in un file di testo (risposta dell'AI). Restituisce il numero di valori reinseriti."""
+    """Ripristina i dati originali in un file (risposta dell'AI): testo, Word/Excel/PowerPoint/OpenDocument (formato
+    mantenuto) o PDF. Restituisce il numero di valori reinseriti."""
+    ext = os.path.splitext(src)[1].lower()
+    del RESTORE_NOTES[:]
+    if ext in OFFICE_EXTS:
+        return restore_office(faker, src, dst, numbers, cancel, progress)
+    if ext == ".pdf":
+        return restore_pdf(faker, src, dst, numbers, cancel, progress)
     blocks, enc, bom, errors = open_text_source(src)
     stats = [0]
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
@@ -2442,7 +2675,9 @@ def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
         if cancel is not None and cancel.is_set():
             raise Cancelled()
         low = os.path.basename(f).lower()
-        if low in skip_names or os.path.splitext(low)[1] in PCAP_EXTS or _looks_binary(f) or _is_session_file(f):
+        is_doc = os.path.splitext(low)[1] in DOC_EXTS
+        if low in skip_names or os.path.splitext(low)[1] in PCAP_EXTS or (not is_doc and _looks_binary(f)) or \
+                _is_session_file(f):
             res.append((rel, "saltato", "non e' un file di testo" if low not in skip_names else "file del programma"))
             done += size
             continue
@@ -2451,6 +2686,8 @@ def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
             n = restore_file(faker, f, os.path.join(dst, rel), numbers, cancel,
                              (lambda fr, b=base, s=size: progress and progress((b + s * fr) / total)))
             res.append((rel, "ok", n))
+            for note in RESTORE_NOTES:
+                res.append((rel, "avviso", note))
         except Cancelled:
             raise
         except (OSError, ValueError) as e:
@@ -2459,6 +2696,747 @@ def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
         if progress:
             progress(min(1.0, done / total))
     return res
+
+
+# @module: restore_docs | Ripristino dei dati originali dentro file Word/Excel/PowerPoint/OpenDocument (formato mantenuto)
+# ---- ripristino in documenti Office / OpenDocument ----------------------------------------------------------------
+# Sono archivi zip di XML: si cambia solo il testo dentro i nodi di testo, quindi stili, tabelle, immagini e impaginazione
+# restano identici. Il testo di un paragrafo e' spesso spezzato in piu' «run» (formattazioni diverse): si ripristina sul
+# testo unito del paragrafo e il risultato viene rimesso nel primo run toccato, senza spostare i confini di formato.
+OFFICE_EXTS = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".docm", ".xlsm", ".pptm", ".dotx"}
+DOC_EXTS = OFFICE_EXTS | {".pdf"}
+_XML_UNESC = (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&"))
+
+
+def _xml_unescape(t):
+    return re.sub(r"&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);",
+                  lambda m: {"lt": "<", "gt": ">", "quot": '"', "apos": "'", "amp": "&"}.get(m.group(1)) or
+                  chr(int(m.group(1)[2:], 16) if m.group(1)[1] in "xX" else int(m.group(1)[1:])), t)
+
+
+def _xml_escape(t):
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _restore_runs(faker, texts, numbers, stats):
+    """Ripristina sul testo unito di piu' run e restituisce i nuovi testi dei run (stesso numero di run)."""
+    joined = "".join(texts)
+    spans = faker.restore_spans(joined, numbers)
+    if not spans:
+        return texts
+    stats[0] += len(spans)
+    res, a = [], 0
+    for t in texts:
+        b = a + len(t)
+        cur, out = a, []
+        for s, e, rep in spans:
+            if e <= a or s >= b:
+                continue
+            if s >= a:                           # il falso comincia in questo run: l'originale va qui
+                out.append(joined[cur:s])
+                out.append(rep)
+            cur = max(cur, min(e, b))
+        out.append(joined[cur:b])
+        res.append("".join(out))
+        a = b
+    return res
+
+
+def _restore_xml(xml, faker, numbers, stats, para_re, node_re):
+    """Applica _restore_runs a ogni paragrafo di un file XML, lasciando intatto tutto il resto."""
+    def fix(m):
+        para = m.group(0)
+        nodes = list(node_re.finditer(para))
+        if not nodes:
+            return para
+        texts = [_xml_unescape(n.group("t")) for n in nodes]
+        new = _restore_runs(faker, texts, numbers, stats)
+        if new == texts:
+            return para
+        out, pos = [], 0
+        for n, old, t in zip(nodes, texts, new):
+            if t == old:
+                continue
+            o = n.group("o") if "o" in n.groupdict() and n.group("o") else None
+            if o is not None and "xml:space" not in o and (t[:1].isspace() or t[-1:].isspace()):
+                out.append(para[pos:n.start("o")])
+                out.append(o[:-1] + ' xml:space="preserve">')
+                out.append(para[n.end("o"):n.start("t")])
+            else:
+                out.append(para[pos:n.start("t")])
+            out.append(_xml_escape(t))
+            pos = n.end("t")
+        out.append(para[pos:])
+        return "".join(out)
+    return para_re.sub(fix, xml)
+
+
+_OOXML_PARTS = (
+    (re.compile(r"^word/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml$"),
+     re.compile(r"<w:p[ >].*?</w:p>", re.S), re.compile(r"(?P<o><w:t(?:\s[^>/]*)?>)(?P<t>[^<]*)</w:t>")),
+    (re.compile(r"^ppt/(slides/slide\d+|notesSlides/notesSlide\d+|comments/[^/]+)\.xml$"),
+     re.compile(r"<a:p[ >].*?</a:p>", re.S), re.compile(r"(?P<o><a:t(?:\s[^>/]*)?>)(?P<t>[^<]*)</a:t>")),
+    (re.compile(r"^xl/(sharedStrings|comments\d*)\.xml$"),
+     re.compile(r"<si>.*?</si>|<comment\b.*?</comment>", re.S), re.compile(r"(?P<o><t(?:\s[^>/]*)?>)(?P<t>[^<]*)</t>")),
+    (re.compile(r"^xl/worksheets/sheet\d+\.xml$"),
+     re.compile(r"<is>.*?</is>", re.S), re.compile(r"(?P<o><t(?:\s[^>/]*)?>)(?P<t>[^<]*)</t>")),
+    (re.compile(r"^(content|styles)\.xml$"),
+     re.compile(r"<text:(p|h)\b[^>]*>.*?</text:\1>", re.S), re.compile(r"(?<=>)(?P<t>[^<>]+)(?=<)")),
+    (re.compile(r"^(xl|ppt|word)/charts/chart\d+\.xml$"),
+     re.compile(r"<(?:a:p|c:pt)\b.*?</(?:a:p|c:pt)>", re.S), re.compile(r"(?P<o><(?:a:t|c:v)(?:\s[^>/]*)?>)(?P<t>[^<]*)</(?:a:t|c:v)>")),
+)
+_XLSX_NUM_CELL = re.compile(r"(<c\b(?![^>]*\bt=\"(?!n\"))[^>]*>(?:<f>.*?</f>)?<v>)([^<]*)(</v>)", re.S)
+
+
+def restore_office(faker, src, dst, numbers=True, cancel=None, progress=None):
+    """Ripristina i valori originali in un .docx/.xlsx/.pptx/.odt/.ods/.odp mantenendone il formato.
+    Restituisce il numero di valori reinseriti."""
+    stats = [0]
+    tmp = dst + ".part"
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    try:
+        with zipfile.ZipFile(src) as zin, zipfile.ZipFile(tmp, "w") as zout:
+            infos = zin.infolist()
+            for k, info in enumerate(infos):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                data = zin.read(info.filename)
+                rule = next((r for r in _OOXML_PARTS if r[0].match(info.filename)), None)
+                if rule is not None and len(data) < 200_000_000:
+                    xml = data.decode("utf-8", "replace")
+                    xml = _restore_xml(xml, faker, numbers, stats, rule[1], rule[2])
+                    if numbers and info.filename.startswith("xl/worksheets/"):
+                        def cell(m):
+                            v = _xml_unescape(m.group(2)).strip()
+                            ent = faker.reverse.get(v.lower())
+                            if ent and ent[1] == "num":                 # cella numerica che vale esattamente un falso
+                                stats[0] += 1
+                                return m.group(1) + _xml_escape(ent[0]) + m.group(3)
+                            return m.group(0)
+                        xml = _XLSX_NUM_CELL.sub(cell, xml)
+                    data = xml.encode("utf-8")
+                zout.writestr(info, data, compress_type=info.compress_type)
+                if progress:
+                    progress((k + 1) / len(infos))
+        os.replace(tmp, dst)
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"non e' un documento valido ({e})") from e
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return stats[0]
+
+
+# ---- ripristino nei PDF (al meglio, solo libreria standard) -------------------------------------------------------
+# Un PDF non ha «paragrafi»: ogni stringa di testo e' posizionata a mano e i font sono spesso sottoinsiemi con solo i
+# glifi usati. Si puo' sostituire sul posto solo se TUTTI i caratteri del valore originale esistono nel font (codifica
+# inversa della ToUnicode o font standard): in quel caso il layout resta quello del PDF. Altrimenti il valore resta falso
+# e viene segnalato. Il file originale non viene riscritto: si aggiunge un «aggiornamento incrementale» (nuove versioni
+# degli stream modificati + nuova tabella xref), cosi' il resto del PDF rimane byte per byte identico.
+RESTORE_NOTES = []                              # avvisi dell'ultimo ripristino (letti dalla GUI / CLI)
+_PDF_WS = b" \t\r\n\f\x00"
+_PDF_DELIM = b"()<>[]{}/%"
+
+
+class _PdfName(str):
+    pass
+
+
+class _PdfRef(tuple):
+    pass
+
+
+def _pdf_tokens(d, pos=0, end=None):
+    """Generatore di token (tipo, inizio, fine, valore): num name str hex op e i simboli [ ] << >>."""
+    n = len(d) if end is None else end
+    num = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+    while pos < n:
+        c = d[pos:pos + 1]
+        if c in _PDF_WS:
+            pos += 1
+        elif c == b"%":
+            e = d.find(b"\n", pos)
+            pos = n if e < 0 else e + 1
+        elif c == b"(":
+            st, depth, out = pos, 1, bytearray()
+            pos += 1
+            while pos < n and depth:
+                ch = d[pos]
+                if ch == 0x5C and pos + 1 < n:                       # backslash
+                    nx = d[pos + 1]
+                    pos += 2
+                    esc = {110: 10, 114: 13, 116: 9, 98: 8, 102: 12, 40: 40, 41: 41, 92: 92}
+                    if nx in esc:
+                        out.append(esc[nx])
+                    elif 48 <= nx <= 55:
+                        oc = chr(nx)
+                        while pos < n and len(oc) < 3 and 48 <= d[pos] <= 55:
+                            oc += chr(d[pos])
+                            pos += 1
+                        out.append(int(oc, 8) & 255)
+                    elif nx in (10, 13):                              # a capo escapato
+                        if nx == 13 and pos < n and d[pos] == 10:
+                            pos += 1
+                    else:
+                        out.append(nx)
+                    continue
+                if ch == 0x28:
+                    depth += 1
+                elif ch == 0x29:
+                    depth -= 1
+                    if not depth:
+                        pos += 1
+                        break
+                out.append(ch)
+                pos += 1
+            yield ("str", st, pos, bytes(out))
+        elif c == b"<":
+            if d[pos + 1:pos + 2] == b"<":
+                yield ("<<", pos, pos + 2, None)
+                pos += 2
+            else:
+                e = d.find(b">", pos)
+                e = n if e < 0 else e
+                hx = re.sub(rb"[^0-9A-Fa-f]", b"", d[pos + 1:e])
+                if len(hx) % 2:
+                    hx += b"0"
+                yield ("hex", pos, e + 1, bytes.fromhex(hx.decode()))
+                pos = e + 1
+        elif c == b">":
+            if d[pos + 1:pos + 2] == b">":
+                yield (">>", pos, pos + 2, None)
+                pos += 2
+            else:
+                pos += 1
+        elif c in (b"[", b"]"):
+            yield (c.decode(), pos, pos + 1, None)
+            pos += 1
+        elif c in (b"{", b"}", b")"):
+            pos += 1
+        elif c == b"/":
+            st = pos
+            pos += 1
+            while pos < n and d[pos:pos + 1] not in _PDF_WS and d[pos:pos + 1] not in _PDF_DELIM:
+                pos += 1
+            nm = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), d[st + 1:pos])
+            yield ("name", st, pos, _PdfName(nm.decode("latin-1")))
+        else:
+            st = pos
+            while pos < n and d[pos:pos + 1] not in _PDF_WS and d[pos:pos + 1] not in _PDF_DELIM:
+                pos += 1
+            if pos == st:
+                pos += 1
+                continue
+            w = d[st:pos]
+            m = num.fullmatch(w)
+            if m:
+                yield ("num", st, pos, float(w) if b"." in w else int(w))
+            else:
+                yield ("op", st, pos, w.decode("latin-1"))
+
+
+def _pdf_parse(toks, first=None):
+    """Valore PDF da un iteratore di token (dizionario, array, nome, numero, riferimento…)."""
+    buf = [first] if first else []
+
+    def nxt():
+        return buf.pop() if buf else next(toks, None)
+
+    def value(t):
+        if t is None:
+            return None
+        k = t[0]
+        if k == "<<":
+            dct = {}
+            while True:
+                t1 = nxt()
+                if t1 is None or t1[0] == ">>":
+                    return dct
+                key = t1[3]
+                v = value(nxt())
+                dct[key] = v
+        if k == "[":
+            arr = []
+            while True:
+                t1 = nxt()
+                if t1 is None or t1[0] == "]":
+                    return arr
+                arr.append(value(t1))
+        if k == "num" and isinstance(t[3], int):
+            t2 = nxt()
+            if t2 is not None and t2[0] == "num" and isinstance(t2[3], int):
+                t3 = nxt()
+                if t3 is not None and t3[0] == "op" and t3[3] == "R":
+                    return _PdfRef((t[3], t2[3]))
+                if t3 is not None:
+                    buf.append(t3)
+            if t2 is not None:
+                buf.append(t2)
+            return t[3]
+        return t[3]
+    return value(nxt())
+
+
+def _pdf_flate(raw, dct):
+    """Decodifica il flusso: ammessi Flate, ASCII85 e ASCIIHex (anche in catena); altro -> None."""
+    f = dct.get("Filter")
+    fl = [f] if isinstance(f, str) else (f or [])
+    if not fl:
+        return raw
+    if dct.get("DecodeParms") or dct.get("DP"):
+        return None
+    data = raw
+    for name in fl:
+        try:
+            if name in ("FlateDecode", "Fl"):
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error:
+                    data = zlib.decompressobj().decompress(data)
+            elif name in ("ASCII85Decode", "A85"):
+                t = data.strip()
+                if t.startswith(b"<~"):
+                    t = t[2:]
+                data = base64.a85decode(t, adobe=False) if not t.endswith(b"~>") else base64.a85decode(t[:-2], adobe=False)
+            elif name in ("ASCIIHexDecode", "AHx"):
+                t = re.sub(rb"\s", b"", data).rstrip(b">")
+                data = bytes.fromhex((t + (b"0" if len(t) % 2 else b"")).decode())
+            else:
+                return None
+        except (zlib.error, ValueError, TypeError):
+            return None
+    return data
+
+
+class _PdfDoc:
+    """Oggetti di un PDF letti per scansione (senza usare la xref: funziona anche con file incrementali o rovinati)."""
+    OBJ = re.compile(rb"(?<![\d])(\d+)[ \t\r\n]+(\d+)[ \t\r\n]+obj\b")
+
+    def __init__(self, data):
+        self.d = data
+        self.obj = {}                 # n -> dict(val=..., gen=, dict_span=(a,b), stream=(a,b) | None, start=, end=)
+        pos = 0
+        while True:
+            m = self.OBJ.search(data, pos)
+            if not m:
+                break
+            n, g = int(m.group(1)), int(m.group(2))
+            toks = _pdf_tokens(data, m.end())
+            try:
+                first = next(toks, None)
+                if first is None:
+                    break
+                val = _pdf_parse(toks, first)
+            except (ValueError, RecursionError):
+                pos = m.end()
+                continue
+            d_end = m.end()
+            info = {"val": val, "gen": g, "start": m.start(), "stream": None}
+            if isinstance(val, dict):
+                # fine del dizionario: primo "stream" o "endobj" dopo i token consumati
+                sm = re.compile(rb"stream(?:\r\n|\n|\r)").search(data, m.end())
+                em = data.find(b"endobj", m.end())
+                if sm and (em < 0 or sm.start() < em) and re.fullmatch(rb"[\s>]*", data[m.end():sm.start()].split(b">>")[-1] or b""):
+                    ss = sm.end()
+                    ee = data.find(b"endstream", ss)
+                    if ee < 0:
+                        ee = len(data)
+                    e2 = ee
+                    if data[e2 - 2:e2] == b"\r\n":
+                        e2 -= 2
+                    elif data[e2 - 1:e2] in (b"\n", b"\r"):
+                        e2 -= 1
+                    info["stream"] = (ss, e2)
+                    info["dict_end"] = sm.start()
+                    d_end = ee + 9
+                else:
+                    d_end = em + 6 if em >= 0 else m.end()
+            self.obj[n] = info
+            pos = max(d_end, m.end())
+        # flussi di oggetti compressi (PDF 1.5+): contengono gli altri dizionari (font, pagine…)
+        for n, info in list(self.obj.items()):
+            v = info["val"]
+            if isinstance(v, dict) and v.get("Type") == "ObjStm" and info["stream"]:
+                raw = self.stream_data(n)
+                if raw is None:
+                    continue
+                cnt, first = v.get("N", 0), v.get("First", 0)
+                head = [t[3] for t in _pdf_tokens(raw, 0, first) if t[0] == "num"]
+                for k in range(min(cnt, len(head) // 2)):
+                    on, off = head[2 * k], head[2 * k + 1]
+                    try:
+                        val = _pdf_parse(_pdf_tokens(raw, first + off))
+                    except (ValueError, RecursionError):
+                        continue
+                    self.obj.setdefault(on, {"val": val, "gen": 0, "start": -1, "stream": None, "inobjstm": True})
+
+    def get(self, v):
+        """Segue un riferimento fino al valore."""
+        for _ in range(20):
+            if isinstance(v, _PdfRef):
+                o = self.obj.get(v[0])
+                v = o["val"] if o else None
+            else:
+                break
+        return v
+
+    def stream_data(self, n):
+        o = self.obj.get(n)
+        if not o or not o["stream"]:
+            return None
+        a, b = o["stream"]
+        return _pdf_flate(self.d[a:b], o["val"])
+
+
+def _cmap_parse(raw):
+    """ToUnicode CMap -> (larghezza del codice in byte, {codice: testo})."""
+    width, dec = 1, {}
+    m = re.search(rb"begincodespacerange(.*?)endcodespacerange", raw, re.S)
+    if m:
+        hx = re.findall(rb"<([0-9A-Fa-f]+)>", m.group(1))
+        if hx:
+            width = max(1, len(hx[0]) // 2)
+
+    def u(h):
+        try:
+            return bytes.fromhex(h.decode() if len(h) % 2 == 0 else h.decode() + "0").decode("utf-16-be", "replace")
+        except ValueError:
+            return ""
+    for blk in re.findall(rb"beginbfchar(.*?)endbfchar", raw, re.S):
+        for a, b in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", blk):
+            dec[int(a, 16)] = u(b)
+    for blk in re.findall(rb"beginbfrange(.*?)endbfrange", raw, re.S):
+        for lo, hi, rest in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[.*?\]|<[0-9A-Fa-f]+>)", blk, re.S):
+            lo_i, hi_i = int(lo, 16), int(hi, 16)
+            if rest.startswith(b"["):
+                for k, h in enumerate(re.findall(rb"<([0-9A-Fa-f]+)>", rest)):
+                    dec[lo_i + k] = u(h)
+            else:
+                base = u(rest[1:-1])
+                if base:
+                    for k in range(min(hi_i - lo_i + 1, 65536)):
+                        dec[lo_i + k] = base[:-1] + chr(ord(base[-1]) + k)
+    return width, dec
+
+
+class _PdfFont:
+    def __init__(self, doc, fdict):
+        self.width, self.dec, self.enc, self.ok = 1, None, None, False
+        fd = doc.get(fdict) or {}
+        tu = fd.get("ToUnicode")
+        if isinstance(tu, _PdfRef):
+            raw = doc.stream_data(tu[0])
+            if raw:
+                self.width, dec = _cmap_parse(raw)
+                self.dec = {k: v for k, v in dec.items() if v}
+                self.enc = {}
+                for code, ch in self.dec.items():
+                    if len(ch) == 1 and ch not in self.enc:
+                        self.enc[ch] = code
+                self.ok = bool(self.dec)
+                return
+        base = str(fd.get("BaseFont", ""))
+        enc = doc.get(fd.get("Encoding"))
+        subset = bool(re.match(r"^[A-Z]{6}\+", base))
+        if not subset and fd.get("Subtype") in ("Type1", "TrueType") and (
+                enc is None or (isinstance(enc, str) and enc in ("WinAnsiEncoding", "MacRomanEncoding", "StandardEncoding"))
+                or (isinstance(enc, dict) and "Differences" not in enc)):
+            self.dec = {i: bytes([i]).decode("cp1252", "replace") for i in range(32, 256)}
+            self.enc = {ch: i for i, ch in self.dec.items() if ch != "�"}
+            self.ok = True
+
+    def decode(self, b):
+        w = self.width
+        if w == 1:
+            return "".join(self.dec.get(c, "�") for c in b)
+        return "".join(self.dec.get(int.from_bytes(b[i:i + w], "big"), "�") for i in range(0, len(b) - w + 1, w))
+
+    def encode(self, text):
+        out = bytearray()
+        for ch in text:
+            c = self.enc.get(ch)
+            if c is None:
+                return None
+            out += c.to_bytes(self.width, "big")
+        return bytes(out)
+
+
+def _pdf_literal(b):
+    out = bytearray(b"(")
+    for c in b:
+        if c in (40, 41, 92):
+            out += b"\\" + bytes([c])
+        elif c < 32 or c > 126:
+            out += b"\\%03o" % c
+        else:
+            out.append(c)
+    return bytes(out + b")")
+
+
+def _pdf_content_edit(doc, data, fonts, faker, numbers, stats, fails, fb=None):
+    """Sostituisce nel contenuto di una pagina i falsi con gli originali. Restituisce i nuovi byte o None.
+    Il testo si unisce per blocco BT..ET (i generatori di PDF spezzano spesso un valore su piu' operatori) e il risultato
+    viene ridistribuito sugli stessi operatori."""
+    cur, cur_name, cur_size = None, None, 11
+    patches = []                                     # (inizio, fine, nuovi byte)
+    stack = []
+    ops = []                                         # operatori di testo del blocco corrente
+
+    def enc_bytes(font, b):
+        return b"<" + b.hex().encode() + b">" if font.width > 1 else _pdf_literal(b)
+
+    def flush():
+        if not ops:
+            return
+        pieces = [font.decode(t[3]) for o in ops for font in [o["font"]] for t in o["toks"]]
+        new = _restore_runs(faker, pieces, numbers, [0])
+        if new != pieces:
+            k = 0
+            for o in ops:
+                n = len(o["toks"])
+                old_o, new_o = pieces[k:k + n], new[k:k + n]
+                k += n
+                if old_o == new_o:
+                    continue
+                encs = []
+                for t, a, b in zip(o["toks"], old_o, new_o):
+                    encs.append(None if a == b else o["font"].encode(b))
+                if all(e is not None or a == b for e, a, b in zip(encs, old_o, new_o)):
+                    for t, e in zip(o["toks"], encs):
+                        if e is not None:
+                            patches.append((t[1], t[2], enc_bytes(o["font"], e)))
+                    continue
+                text = "".join(new_o)                  # il font non ha i caratteri: serve il font sostitutivo
+                if fb is None or o["name"] is None or o["kind"] == "q":
+                    fails.append(text)
+                    continue
+                fb.append(text)
+                pre = b"/PAFH %g Tf " % o["size"] + _pdf_literal(text.encode("cp1252", "replace")) + \
+                    b" Tj /" + str(o["name"]).encode("latin-1") + b" %g Tf " % o["size"]
+                patches.append((o["a"], o["b"], pre + (b"[]" if o["kind"] == "TJ" else b"()")))
+        del ops[:]
+
+    for t in _pdf_tokens(data):
+        k = t[0]
+        if k in ("str", "hex", "num", "name", "[", "<<"):
+            stack.append(t)
+            continue
+        if k == "]":
+            i = len(stack) - 1
+            while i >= 0 and stack[i][0] != "[":
+                i -= 1
+            if i >= 0:
+                items = stack[i + 1:]
+                a0 = stack[i][1]
+                del stack[i:]
+                stack.append(("arr", a0, t[2], items))
+            continue
+        if k == ">>":
+            stack.clear()
+            continue
+        if k != "op":
+            continue
+        op = t[3]
+        if op == "Tf" and len(stack) >= 2 and stack[-2][0] == "name":
+            cur = fonts.get(stack[-2][3])
+            cur_name = stack[-2][3]
+            cur_size = stack[-1][3] if stack[-1][0] == "num" else cur_size
+        elif op in ("ET", "BT"):
+            flush()
+        elif op in ("Tj", "'", '"') and stack and stack[-1][0] in ("str", "hex") and cur is not None and cur.ok:
+            tok = stack[-1]
+            ops.append({"font": cur, "name": cur_name, "size": cur_size, "kind": "Tj" if op == "Tj" else "q",
+                        "toks": [tok], "a": tok[1], "b": tok[2]})
+        elif op == "TJ" and stack and stack[-1][0] == "arr" and cur is not None and cur.ok:
+            items = [x for x in stack[-1][3] if x[0] in ("str", "hex")]
+            if items:
+                ops.append({"font": cur, "name": cur_name, "size": cur_size, "kind": "TJ", "toks": items,
+                            "a": stack[-1][1], "b": stack[-1][2]})
+        stack.clear()
+    flush()
+    if not patches:
+        return None
+    out, pos = [], 0
+    for a, b, r in sorted(patches):
+        out.append(data[pos:a])
+        out.append(r)
+        pos = b
+    out.append(data[pos:])
+    stats[0] += len(patches)
+    return b"".join(out)
+
+
+def _pdf_ser(v):
+    """Serializza un valore PDF letto da _pdf_parse."""
+    if isinstance(v, _PdfRef):
+        return b"%d %d R" % (v[0], v[1])
+    if isinstance(v, _PdfName):
+        return b"/" + re.sub(rb"[^A-Za-z0-9_.+-]", lambda m: b"#%02X" % m.group(0)[0], str(v).encode("latin-1"))
+    if isinstance(v, dict):
+        return b"<< " + b" ".join(_pdf_ser(k) + b" " + _pdf_ser(x) for k, x in v.items()) + b" >>"
+    if isinstance(v, (list, tuple)):
+        return b"[" + b" ".join(_pdf_ser(x) for x in v) + b"]"
+    if isinstance(v, bool):
+        return b"true" if v else b"false"
+    if v is None:
+        return b"null"
+    if isinstance(v, bytes):
+        return b"<" + v.hex().encode() + b">"
+    if isinstance(v, float):
+        return (b"%.6f" % v).rstrip(b"0").rstrip(b".") or b"0"
+    if isinstance(v, int):
+        return b"%d" % v
+    return str(v).encode("latin-1", "replace")                # parole chiave (true/false/null…)
+
+
+def restore_pdf(faker, src, dst, numbers=True, cancel=None, progress=None):
+    """Ripristina i dati originali in un PDF sostituendo il testo sul posto (aggiornamento incrementale).
+    Restituisce il numero di valori reinseriti; gli avvisi sono in RESTORE_NOTES."""
+    del RESTORE_NOTES[:]
+    with open(src, "rb") as fh:
+        data = fh.read()
+    if b"/Encrypt" in data[-4096:] or re.search(rb"/Encrypt\s+\d+\s+\d+\s+R", data[-8192:]):
+        raise ValueError("PDF protetto da password: non posso modificarlo")
+    doc = _PdfDoc(data)
+    # font per nome di risorsa (per pagina / modulo) e pagine
+    page_fonts = {}                                   # n flusso contenuto -> {nome: _PdfFont}
+    owners = {}                                       # n flusso contenuto -> oggetti (pagina / modulo) che lo usano
+    font_cache = {}
+
+    def fonts_of(res):
+        res = doc.get(res) or {}
+        fd = doc.get(res.get("Font")) or {}
+        out = {}
+        for name, ref in fd.items():
+            key = ref[0] if isinstance(ref, _PdfRef) else id(ref)
+            if key not in font_cache:
+                font_cache[key] = _PdfFont(doc, ref)
+            out[name] = font_cache[key]
+        return out
+
+    def inherited_resources(o):
+        for _ in range(12):
+            v = o.get("Resources")
+            if v is not None:
+                return v
+            o = doc.get(o.get("Parent")) or {}
+            if not isinstance(o, dict):
+                return None
+        return None
+    for n, info in doc.obj.items():
+        v = info["val"]
+        if isinstance(v, dict) and v.get("Type") == "Page":
+            res = inherited_resources(v)
+            c = v.get("Contents")
+            for r in ([c] if isinstance(c, _PdfRef) else (c or [])):
+                if isinstance(r, _PdfRef):
+                    page_fonts.setdefault(r[0], fonts_of(res))
+                    owners.setdefault(r[0], []).append((n, res))
+        elif isinstance(v, dict) and v.get("Subtype") == "Form" and info["stream"]:
+            page_fonts.setdefault(n, fonts_of(v.get("Resources")))
+            owners.setdefault(n, []).append((n, v.get("Resources")))
+    allfonts = {}
+    for fm in page_fonts.values():
+        for k, f in fm.items():
+            allfonts.setdefault(k, f)
+    stats, fails, newobjs, fbtxt, need_fb = [0], [], [], [], {}
+    todo = [(n, i) for n, i in doc.obj.items() if i["stream"] and isinstance(i["val"], dict)]
+    for k, (n, info) in enumerate(todo):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        v = info["val"]
+        if v.get("Type") in ("ObjStm", "XRef", "Metadata") or v.get("Subtype") in ("Image", "Type1C", "CIDFontType0C", "OpenType"):
+            continue
+        a, b = info["stream"]
+        if b - a > 40_000_000:
+            continue
+        dec = doc.stream_data(n)
+        if not dec or (b"Tj" not in dec and b"TJ" not in dec):
+            continue
+        nfb = len(fbtxt)
+        new = _pdf_content_edit(doc, dec, page_fonts.get(n, allfonts), faker, numbers, stats, fails, fbtxt)
+        if len(fbtxt) > nfb:
+            for ow, res in owners.get(n, [(n, None)]):
+                need_fb[ow] = res
+        if new is not None:
+            newobjs.append((n, info, new))
+        if progress:
+            progress((k + 1) / max(1, len(todo)))
+    if fbtxt:
+        RESTORE_NOTES.append(f"{len(fbtxt):,} testi reinseriti con il font Helvetica perche' il font incorporato nel PDF non ha "
+                             f"tutti i caratteri: l'aspetto di quelle righe puo' cambiare. Per un risultato identico chiedi "
+                             f"all'AI un file .docx/.xlsx.")
+    if fails:
+        RESTORE_NOTES.append(f"{len(fails):,} valori non sostituibili (es. «{fails[0][:30]}»). "
+                             f"Per un risultato completo chiedi all'AI un file .docx/.xlsx.")
+    if not newobjs:
+        if not fails:
+            RESTORE_NOTES.append("Nessun valore da ripristinare trovato nel testo del PDF (se il testo e' in immagini "
+                                 "o in font non standard non e' leggibile da qui).")
+        shutil.copyfile(src, dst + ".part")
+        os.replace(dst + ".part", dst)
+        return 0
+    # aggiornamento incrementale
+    sx = re.findall(rb"startxref\s+(\d+)", data)
+    roots = re.findall(rb"/Root\s+(\d+)\s+(\d+)\s+R", data)
+    sizes = [int(x) for x in re.findall(rb"/Size\s+(\d+)", data)]
+    if not sx or not roots:
+        raise ValueError("struttura del PDF non riconosciuta")
+    nextn = max(max(doc.obj) + 1, max(sizes + [0]))
+    new_streams = {n: nw for n, _i, nw in newobjs}
+    new_dicts = {}
+    fobj = None
+    if need_fb:
+        fobj = nextn
+        nextn += 1
+        ref = _PdfRef((fobj, 0))
+        for ow, res in need_fb.items():
+            ov = doc.obj[ow]["val"]
+            r = dict(doc.get(res) or {}) if res is not None else {}
+            fd = dict(doc.get(r.get("Font")) or {})
+            fd[_PdfName("PAFH")] = ref
+            r[_PdfName("Font")] = fd
+            nd = dict(ov)
+            nd[_PdfName("Resources")] = r
+            new_dicts[ow] = nd
+    out = bytearray(data)
+    if not out.endswith(b"\n"):
+        out += b"\n"
+    offsets = []
+    if fobj is not None:
+        offsets.append((fobj, 0, len(out)))
+        out += (b"%d 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n" % fobj)
+    for n in sorted(set(new_streams) | set(new_dicts)):
+        info = doc.obj[n]
+        val = dict(new_dicts.get(n, info["val"]))
+        gen = info["gen"]
+        offsets.append((n, gen, len(out)))
+        if info["stream"]:
+            if n in new_streams:
+                body = zlib.compress(new_streams[n], 6)
+                val.pop("DecodeParms", None)
+                val.pop("DP", None)
+                val[_PdfName("Filter")] = _PdfName("FlateDecode")
+            else:
+                a, b = info["stream"]
+                body = data[a:b]
+            val[_PdfName("Length")] = len(body)
+            out += b"%d %d obj\n" % (n, gen) + _pdf_ser(val) + b"\nstream\n" + body + b"\nendstream\nendobj\n"
+        else:
+            out += b"%d %d obj\n" % (n, gen) + _pdf_ser(val) + b"\nendobj\n"
+    xpos = len(out)
+    out += b"xref\n"
+    for n, g, off in sorted(offsets):
+        out += b"%d 1\n%010d %05d n \n" % (n, off, g)
+    out += b"trailer\n<< /Size %d /Root %d %d R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        nextn, int(roots[-1][0]), int(roots[-1][1]), int(sx[-1]), xpos)
+    with open(dst + ".part", "wb") as fh:
+        fh.write(out)
+    os.replace(dst + ".part", dst)
+    return stats[0]
 
 
 # @module: pcap_defs | PCAP: errori, impostazioni di default, scelte e livelli di dettaglio, sanificazione
@@ -2478,7 +3456,7 @@ PCAP_DEFAULTS = {
     "rules": {},          # altre regole del testo (nomi, email, SQL…): {chiave: bool}; mancante = come il profilo
 }
 # regole gia' coperte dai campi PCAP (non si ripetono nella scheda «Regole»)
-PCAP_COVERED = {"ip", "ip_mask", "mac", "hosts", "keep_known_hosts", "secrets", "kv", "urlcred", "entropy",
+PCAP_COVERED = {"ip", "ip_mask", "mac", "hosts", "keep_known_hosts", "secrets", "kv", "urlcred",
                 "placeholders"}
 # spente per default nei report (romperebbero la struttura: tempi, contatori, porte…), ma attivabili
 PCAP_RISKY = {"numbers", "dates_time", "dates_years", "codes", "sqlall"}
@@ -4679,11 +5657,13 @@ def tshark_valid_fields(exe):
     return _TSHARK_FIELDS_CACHE[exe]
 
 
-SIDE_PASS_PACKETS = 300000                      # pacchetti sui quali girano le passate accessorie di tshark
+# pacchetti sui quali girano le passate accessorie di tshark (gerarchia protocolli, expert): con piu' core si va piu' a fondo
+SIDE_PASS_PACKETS = 300000 if _cpus() < 4 else (600000 if _cpus() < 8 else 1500000)
+PARALLEL_MIN_BYTES = 24 * 1024 * 1024           # sotto questa dimensione tshark gira in un solo processo
 SIDE_PASS_TIMEOUT = 240                         # secondi massimi per ciascuna
 
 
-def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
+def _run_tshark_single(exe, path, total, cfg, cancel=None, progress=None, notes=None):
     """Righe dei pacchetti scelte con le colonne di Wireshark (Protocol/Info di QUALSIASI dissettore),
     gerarchia dei protocolli e informazioni 'expert'. Restituisce un dict per render_report."""
     cap = PCAP_DETAIL[cfg.get("detail", "normal")]
@@ -4762,6 +5742,258 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
                      f"(file di {total:,}), per contenere i tempi.")
     res["phs"], res["expert"] = side.get("phs", ""), side.get("expert", "")
     return res
+_RE_ANOM = re.compile(r"retransmission|\[rst|malformed|unreachable|error|refused|nxdomain|fail|reset|alert", re.I)
+
+
+def pcap_split_plan(path, nparts, cancel=None):
+    """Divide un pcap/pcapng in blocchi di pacchetti interi di dimensione simile, senza copiarlo.
+    Restituisce (prefisso, [(inizio_byte, fine_byte, pacchetti_prima, n_pacchetti)]) o None se non e' possibile
+    (formato insolito, piu' sezioni pcapng, file danneggiato): in quel caso si usa un solo processo."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size < 64:
+            return None
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            magic = bytes(mm[:4])
+            cuts = []                                    # (offset, indice del pacchetto) di inizio di ogni blocco
+            target = size / nparts
+            if magic in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d"):
+                le = magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1")
+                u = struct.Struct("<I" if le else ">I").unpack_from
+                prefix, off, i = bytes(mm[:24]), 24, 0
+                cuts.append((24, 0))
+                nxt = 1
+                while off + 16 <= size:
+                    incl = u(mm, off + 8)[0]
+                    if incl > 0x4000000 or off + 16 + incl > size:
+                        break
+                    if nxt < nparts and off >= nxt * target:
+                        cuts.append((off, i))
+                        nxt += 1
+                    off += 16 + incl
+                    i += 1
+                    if (i & 0xFFFF) == 0 and cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                end = off
+            elif magic == b"\x0a\x0d\x0d\x0a":
+                le = bytes(mm[8:12]) == b"\x4d\x3c\x2b\x1a"
+                u2 = struct.Struct("<II" if le else ">II").unpack_from
+                off, i, pre_end, nxt = 0, 0, None, 1
+                while off + 12 <= size:
+                    bt, bl = u2(mm, off)
+                    if bl < 12 or bl % 4 or off + bl > size:
+                        break
+                    if bt == 0x0A0D0D0A and off > 0:
+                        return None                      # piu' sezioni: non divido
+                    if bt in (6, 3, 2):
+                        if pre_end is None:
+                            pre_end = off
+                            cuts.append((off, 0))
+                        elif nxt < nparts and off >= nxt * target:
+                            cuts.append((off, i))
+                            nxt += 1
+                        i += 1
+                        if (i & 0xFFFF) == 0 and cancel is not None and cancel.is_set():
+                            raise Cancelled()
+                    elif bt == 1 and pre_end is not None:
+                        return None                      # interfaccia dichiarata dopo i pacchetti
+                    off += bl
+                if pre_end is None:
+                    return None
+                prefix, end = bytes(mm[:pre_end]), off
+            else:
+                return None
+    if len(cuts) < 2:
+        return None
+    total = i
+    plan = []
+    for k, (a, first_i) in enumerate(cuts):
+        b = cuts[k + 1][0] if k + 1 < len(cuts) else end
+        n = (cuts[k + 1][1] if k + 1 < len(cuts) else total) - first_i
+        plan.append((a, b, first_i, n))
+    return prefix, plan
+
+
+def _ts_write_part(path, prefix, a, b, dst):
+    with open(path, "rb") as src, open(dst, "wb") as out:
+        out.write(prefix)
+        src.seek(a)
+        left = b - a
+        while left > 0:
+            chunk = src.read(min(left, 8 << 20))
+            if not chunk:
+                break
+            out.write(chunk)
+            left -= len(chunk)
+
+
+def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
+    """Come _run_tshark_single, ma divide la cattura in blocchi elaborati da piu' processi tshark insieme."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    nparts = min(6, max(1, _cpus() - 1)) if size >= PARALLEL_MIN_BYTES else 1
+    if nparts < 2 or cfg.get("tshark_parallel") is False:
+        return _run_tshark_single(exe, path, total, cfg, cancel, progress, notes)
+    tmp = None
+    try:
+        plan = pcap_split_plan(path, nparts, cancel)
+        if plan is None:
+            return _run_tshark_single(exe, path, total, cfg, cancel, progress, notes)
+        prefix, parts = plan
+        try:
+            if shutil.disk_usage(tempfile.gettempdir()).free < size * 1.3 + (64 << 20):
+                return _run_tshark_single(exe, path, total, cfg, cancel, progress, notes)
+        except OSError:
+            pass
+        tmp = tempfile.mkdtemp(prefix="pa_ts_")
+        return _run_tshark_parts(exe, path, prefix, parts, tmp, cfg, cancel, progress, notes)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_tshark_parts(exe, path, prefix, parts, tmp, cfg, cancel, progress, notes):
+    cap = PCAP_DETAIL[cfg.get("detail", "normal")]
+    first = cap["tshark"]
+    res = {"lines": [], "seen": 0, "phs": "", "expert": ""}
+    known = tshark_valid_fields(exe)
+    sens = [(f, c) for f, c in TSHARK_SENS if known is None or f in known]
+    fields = ["frame.number", "frame.time_epoch", "_ws.col.Protocol", "_ws.col.Source", "_ws.col.Destination",
+              "frame.len", "_ws.col.Info"] + [f for f, _c in sens]
+    base = ["-T", "fields", "-E", "separator=/t", "-E", "occurrence=a", "-E", "aggregator=\x1f"]
+    for f in fields:
+        base += ["-e", f]
+    total = sum(x[3] for x in parts)
+    side, done = {}, [0] * len(parts)
+    stop = threading.Event()
+    stopper = _EitherSet(cancel, stop)
+    side_n = SIDE_PASS_PACKETS
+
+    def _side(key, args):                       # passate accessorie: processi tshark a parte
+        try:
+            side[key] = _tshark_text(exe, path, ["-c", str(side_n)] + args, stopper, timeout=SIDE_PASS_TIMEOUT)[0]
+        except (OSError, Cancelled):
+            side[key] = ""
+    workers = [threading.Thread(target=_side, args=(k, a), daemon=True)
+               for k, a in (("phs", ["-q", "-z", "io,phs"]), ("expert", ["-q", "-z", "expert"]))]
+    for w in workers:
+        w.start()
+    outs, errs = [None] * len(parts), [""] * len(parts)
+
+    def work(k):
+        a, b, first_i, n = parts[k]
+        pp = os.path.join(tmp, f"part{k}.pcap")
+        try:
+            _ts_write_part(path, prefix, a, b, pp)
+            errf = tempfile.TemporaryFile()
+            p = _popen(_tshark_cmd(exe, pp, *base), errf)
+            keep, per, anom, local, head = [], {}, 0, 0, first // 2
+            try:
+                for raw in p.stdout:
+                    parts_ = raw.decode("utf-8", "replace").rstrip("\r\n").split("\t")
+                    if len(parts_) < 7:
+                        continue
+                    local += 1
+                    no = first_i + local
+                    proto, info = parts_[2], parts_[6]
+                    c = per.get(proto, 0) + 1
+                    per[proto] = c
+                    take = no <= head or c <= 3
+                    if not take and anom < first // 3 and _RE_ANOM.search(info):
+                        take, anom = True, anom + 1
+                    if take:
+                        parts_ += [""] * (7 + len(sens) - len(parts_))
+                        names = {}
+                        for (_f, cat), val in zip(sens, parts_[7:]):
+                            for v in val.split("\x1f"):
+                                v = v.strip()
+                                if len(v) >= 3:
+                                    names.setdefault(cat, []).append(v)
+                        keep.append((no, parts_[1], proto, parts_[3], parts_[4], parts_[5], info, names))
+                    if (local & 0x3FF) == 0:
+                        done[k] = local
+                        if stopper.is_set():
+                            p.kill()
+                            return
+                done[k] = local
+                p.wait(timeout=60)
+                errf.seek(0)
+                errs[k] = errf.read(2000).decode("utf-8", "replace").strip()
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            outs[k] = (keep, local)
+        except Cancelled:
+            pass
+        except (OSError, subprocess.SubprocessError) as e:
+            errs[k] = str(e)
+        finally:
+            try:
+                os.remove(pp)
+            except OSError:
+                pass
+
+    ths = [threading.Thread(target=work, args=(k,), daemon=True) for k in range(len(parts))]
+    for t in ths:
+        t.start()
+    try:
+        t_wait = time.time()
+        while any(t.is_alive() for t in ths) or any(w.is_alive() for w in workers):
+            for t in ths:
+                t.join(0.25)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if progress:
+                main = min(1.0, sum(done) / max(1, total))
+                tail = 0.0 if any(t.is_alive() for t in ths) else \
+                    (1 - 1 / (1 + (time.time() - t_wait) / 60.0))
+                progress(min(1.0, 0.9 * main + 0.1 * tail))
+    except BaseException:
+        stop.set()
+        raise
+    cands, seen = [], 0
+    for k, o in enumerate(outs):
+        if o is None:
+            if notes is not None:
+                notes.append(f"tshark: blocco {k + 1}/{len(parts)} non elaborato" + (f" ({errs[k][:120]})" if errs[k] else "") + ".")
+            continue
+        cands.extend(o[0])
+        seen += o[1]
+    # stessa selezione della lettura a processo singolo, applicata ai candidati in ordine di pacchetto
+    t0 = None
+    for c in cands:
+        if c[0] == 1 or t0 is None:
+            try:
+                t0 = float(c[1])
+            except ValueError:
+                t0 = 0.0
+            break
+    sel, per_proto, anom_n = [], Counter(), 0
+    for no, ep, proto, s_, d, ln, info, names in cands:
+        per_proto[proto] += 1
+        take = no <= first // 2 or per_proto[proto] <= 3
+        if not take and anom_n < first // 3 and _RE_ANOM.search(info):
+            take, anom_n = True, anom_n + 1
+        if take and len(sel) < first * 2:
+            try:
+                tt = "%.9f" % (float(ep) - t0)
+            except ValueError:
+                tt = ep
+            sel.append((str(no), tt, proto, s_, d, ln, info, names))
+    res["lines"], res["seen"] = sel, seen
+    if not sel and notes is not None:
+        e = next((x for x in errs if x), "")
+        notes.append("tshark non ha restituito pacchetti" + (f": {e.splitlines()[0][:160]}" if e else "."))
+    if notes is not None:
+        notes.append(f"tshark ha elaborato la cattura in {len(parts)} blocchi in parallelo.")
+        if seen > side_n:
+            notes.append(f"Gerarchia dei protocolli e segnalazioni expert calcolate sui primi {side_n:,} pacchetti "
+                         f"(file di {seen:,}), per contenere i tempi.")
+    res["phs"], res["expert"] = side.get("phs", ""), side.get("expert", "")
+    return res
+
 # @module: pcap_zeek | PCAP: integrazione opzionale con Zeek (installazione nativa, WSL o container Docker)
 # ---- Zeek (opzionale) ---------------------------------------------------------------------------------------------
 ZEEK_IMAGE = "zeek/zeek:latest"
@@ -5100,7 +6332,7 @@ def pcap_engine_opts(cfg, profile_opts):
     o["num"] = profile_opts.get("num")
     o.update(pcap_rules(cfg, profile_opts))
     o.update(mac=cfg["mac"], ip=cfg["ip"], ip_mask=cfg["ip"], hosts=cfg["hosts"], keep_known_hosts=cfg["keep_known"],
-             secrets=cfg["auth"], kv=cfg["auth"], urlcred=cfg["auth"], entropy=cfg["auth"])
+             secrets=cfg["auth"], kv=cfg["auth"], urlcred=cfg["auth"])
     return o
 
 
@@ -5117,15 +6349,6 @@ def pcap_key(path, cfg, tshark):
         sig = None
     use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
     return (os.path.abspath(path), sig, cfg["detail"], use_ts, cfg.get("zeek", "off"))
-
-
-class _EitherSet:
-    """Evento 'annulla' che scatta se lo e' uno dei due."""
-    def __init__(self, a, b):
-        self.a, self.b = a, b
-
-    def is_set(self):
-        return bool(self.a is not None and self.a.is_set()) or self.b.is_set()
 
 
 def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
@@ -5156,17 +6379,42 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
         zth = threading.Thread(target=_run_zeek, daemon=True)
         zth.start()
     tot = 0.9 if (use_ts or zr) else 0.85
-    a_w = 0.55 if use_ts else (0.7 if zr else 1.0)
+    # il lettore interno e tshark lavorano insieme: tshark e' un altro processo (e, per le catture grandi, ne lancia piu' d'uno)
+    a_w = 0.3 if use_ts else (0.7 if zr else 1.0)
+    pa_, pb_ = [0.0], [0.0]
+    pbox = {}
+
+    def _mix():
+        prog(tot * (a_w * pa_[0] + (1 - a_w) * pb_[0] if use_ts else a_w * pa_[0]))
+    tsbox, tsth = {}, None
+    if use_ts:
+        def _run_ts():
+            try:
+                tn = []
+                tsbox["ts"] = run_tshark(use_ts, path, None, cfg, _EitherSet(cancel, zstop),
+                                         lambda f: (pb_.__setitem__(0, f), _mix()), tn)
+                tsbox["notes"] = tn
+            except BaseException as e:
+                tsbox["err"] = e
+        tsth = threading.Thread(target=_run_ts, daemon=True)
+        tsth.start()
     try:
-        ph("Lettura dei pacchetti (lettore interno)" + (" · Zeek in parallelo" if zr is not None else ""))
-        an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * a_w * tot))
+        ph("Lettura dei pacchetti (lettore interno)" + (" · tshark in parallelo" if use_ts else "") +
+           (" · Zeek in parallelo" if zr is not None else ""))
+        an = pcap_analyze(path, cfg, cancel, lambda f: (pa_.__setitem__(0, f), _mix()))
         ts = None
-        if use_ts:
+        if tsth is not None:
             ph("tshark: estrazione dei campi dei protocolli" + (" · Zeek in parallelo" if zr is not None else ""))
-            ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog((a_w + f * (1 - a_w) * 0.8) * tot),
-                            notes)
+            while tsth.is_alive():
+                tsth.join(0.3)
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+            if "err" in tsbox:
+                raise tsbox["err"]
+            ts = tsbox.get("ts")
+            notes.extend(tsbox.get("notes", []))
     except BaseException:
-        zstop.set()                                  # un errore (o l'annullamento) ferma anche Zeek
+        zstop.set()                                  # un errore (o l'annullamento) ferma anche Zeek e tshark
         raise
     zk = None
     if zth is not None:
@@ -5201,27 +6449,6 @@ def _alias_labels(val, cat):
         if len(loc) >= 5 and re.search(r"[-_.\d]", loc):
             out.add(loc)
     return out
-
-
-def trie_regex(words):
-    """Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
-    (una alternation piatta con migliaia di voci e' quadratica)."""
-    trie = {}
-    for w in words:
-        node = trie
-        for ch in w.lower():
-            node = node.setdefault(ch, {})
-        node[""] = True
-
-    def build(node):
-        end = "" in node
-        alts = [re.escape(ch) + build(sub) for ch, sub in sorted(node.items()) if ch != ""]
-        if not alts:
-            return ""
-        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
-        return "(?:" + body + ")?" if end else body
-
-    return build(trie)
 
 
 def learned_pass(secs, cfg):
@@ -6553,6 +7780,9 @@ if tk is not None:
         """Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
         oppure con una sessione salvata."""
         CURRENT = "Mappatura attuale"
+        FILETYPES = [("Testo, Word, Excel, PowerPoint, OpenDocument, PDF",
+                      "*.txt *.md *.csv *.json *.log *.docx *.xlsx *.pptx *.odt *.ods *.odp *.pdf"),
+                     ("Tutti i file", "*.*")]
 
         def __init__(self, app, session_path=None):
             super().__init__(app)
@@ -6585,13 +7815,18 @@ if tk is not None:
             nb.add(t1, text="Testo o file")
             nb.add(t2, text="Cartella")
             # -- testo
+            ttk.Label(t1, style="Muted.TLabel", wraplength=940, justify="left", text=(
+                "Incolla qui il testo della risposta dell'AI, oppure apri un file: i documenti Word, Excel, PowerPoint, "
+                "OpenDocument (.docx .xlsx .pptx .odt .ods .odp) e i PDF vengono ripristinati restando nello stesso "
+                "formato e vengono salvati come nuovo file. Nei PDF il testo viene sostituito sul posto: se il font "
+                "non ha tutti i caratteri la riga usa Helvetica; meglio chiedere all'AI un .docx/.xlsx.")).pack(anchor="w", pady=(0, 4))
             ttk.Label(t1, text="Incolla qui la risposta dell'AI (con i dati finti):").pack(anchor="w")
             self.src = ScrolledText(t1, wrap="word", height=8, font=app._mono(), undo=True)
             self.src.pack(fill="both", expand=True)
             rb = ttk.Frame(t1)
             rb.pack(fill="x", pady=4)
             ttk.Button(rb, text="⟲ Ripristina", style="Accent.TButton", command=self.run_text).pack(side="left")
-            ttk.Button(rb, text="Apri file…", command=self.open_text).pack(side="left", padx=6)
+            ttk.Button(rb, text="Apri file (testo, Word, Excel, PDF…)…", command=self.open_text).pack(side="left", padx=6)
             ttk.Button(rb, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(rb, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(rb, text="Ripristina un file e salva…", command=self.run_file).pack(side="left", padx=6)
@@ -6600,8 +7835,8 @@ if tk is not None:
             self.dst.pack(fill="both", expand=True)
             # -- cartella
             ttk.Label(t2, style="Muted.TLabel", wraplength=900, justify="left", text=(
-                "Ripristina tutti i file di testo di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…), "
-                "mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
+                "Ripristina tutti i file di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…, documenti "
+                "Word/Excel/PowerPoint/OpenDocument e PDF restano nello stesso formato), mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
                 "cartella.")).pack(anchor="w", pady=(0, 6))
             self.in_var, self.out_var = tk.StringVar(), tk.StringVar()
             for lab, var, cmd in (("Cartella con le risposte dell'AI", self.in_var, self.pick_in),
@@ -6695,8 +7930,11 @@ if tk is not None:
                             "Nessun valore da ripristinare: la mappatura scelta e' quella giusta per questa risposta?")
 
         def open_text(self):
-            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI")
+            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI", filetypes=self.FILETYPES)
             if not p:
+                return
+            if os.path.splitext(p)[1].lower() in DOC_EXTS:
+                self._restore_doc(p)
                 return
             try:
                 blocks, _e, _b, _er = open_text_source(p)
@@ -6723,9 +7961,17 @@ if tk is not None:
             f = self._faker()
             if f is None:
                 return
-            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI")
+            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI", filetypes=self.FILETYPES)
             if not p:
                 return
+            self._restore_doc(p, f)
+
+        def _restore_doc(self, p, f=None):
+            """Ripristina un file (anche Word/Excel/PDF) e lo salva con lo stesso formato."""
+            if f is None:
+                f = self._faker()
+                if f is None:
+                    return
             base, ext = os.path.splitext(p)
             q = filedialog.asksaveasfilename(parent=self, title="Salva il file ripristinato",
                                              initialfile=os.path.basename(base) + "_ripristinato" + ext)
@@ -6734,12 +7980,18 @@ if tk is not None:
             if os.path.abspath(q) == os.path.abspath(p):
                 messagebox.showerror("Ripristino", "Scegli un file di destinazione diverso dall'originale.", parent=self)
                 return
+            self.status.set("Ripristino in corso…")
+            self.update_idletasks()
             try:
                 n = restore_file(f, p, q, self.nums.get())
-            except (OSError, ValueError) as e:
-                messagebox.showerror("Ripristino", str(e), parent=self)
+            except (OSError, ValueError, zipfile.BadZipFile) as e:
+                messagebox.showerror("Ripristino", f"Non riesco a ripristinare il file: {e}", parent=self)
                 return
-            self.status.set(f"{n:,} valori originali reinseriti → {q}")
+            notes = list(RESTORE_NOTES)
+            self.status.set(f"{n:,} valori originali reinseriti → {q}" +
+                            ("" if n else " — nessun valore trovato: mappatura sbagliata?"))
+            if notes:
+                messagebox.showwarning("Ripristino", "\n\n".join(notes), parent=self)
 
         # -- cartella
         def pick_in(self):
@@ -9563,10 +10815,15 @@ def main():
                 if out_path:
                     n = restore_file(fk, src, out_path, not no_num)
                     print(f"Ripristinati {n} valori in {out_path}", file=sys.stderr)
+                    for note in RESTORE_NOTES:
+                        print(f"Avviso: {note}", file=sys.stderr)
+                elif os.path.splitext(src)[1].lower() in DOC_EXTS:
+                    print("Per Word/Excel/PowerPoint/OpenDocument/PDF indica il file di uscita con -o.", file=sys.stderr)
+                    sys.exit(2)
                 else:
                     blocks, _e, _b, _er = open_text_source(src)
                     sys.stdout.buffer.write(fk.restore("".join(b for b, _f in blocks), not no_num).encode("utf-8", "replace"))
-        except OSError as e:
+        except (OSError, ValueError, zipfile.BadZipFile) as e:
             print(f"Errore: {e}", file=sys.stderr)
             sys.exit(1)
         return
@@ -9650,4 +10907,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()                 # exe di PyInstaller: i processi figli ripartono da qui
     main()

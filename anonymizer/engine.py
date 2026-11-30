@@ -4,18 +4,57 @@
 AUTO-GENERATO da split_project.py a partire da prompt_anonymizer.py: NON modificare qui.
 Modifica il file unico e rigenera con:  python split_project.py"""
 
+import atexit
+import base64
 import bisect
 import importlib
 import ipaddress
+import os
 import re
 from collections import Counter
-from .checks import iban_ok, luhn_ok, shannon
+from .checks import _cpus, b64_decode_text, b64_plausible, iban_ok, luhn_ok, shannon
 from .constants import Finding, Item, Match, P, Result
 from .data_names import CODE_ALLOW, FIRST_NAMES, LAST_NAMES, PARTICLES, SAFE_HOSTS, SAFE_USERS, STOP
 from .faker import Faker, PLACEHOLDER, is_stop_word, key_category, person_shape
-from .patterns import DEFAULT_NUM, RE_ADDRESS, RE_BEARER, RE_CAPSEQ, RE_CARD, RE_CF, RE_CLI, RE_CODE1, RE_CODE2, RE_CONN, RE_D_COMPACT, RE_D_DMY, RE_D_EPOCH, RE_D_ISO, RE_D_TEXT, RE_EMAIL, RE_ENTROPY, RE_HASH, RE_HOST, RE_IBAN, RE_IKV, RE_INSERT, RE_IPMASK, RE_IPV4, RE_IPV6, RE_JOINED_NAME, RE_LKV, RE_MAC, RE_NUM, RE_PATH, RE_PEM, RE_PHONE, RE_PIVA, RE_QKV, RE_SQLPW, RE_SQLSTR, RE_TIME, RE_TITLE, RE_TOKENS, RE_UUID, RE_WORD, RE_YEAR
+from .patterns import DEFAULT_NUM, RE_ADDRESS, RE_B64, RE_BASIC, RE_BEARER, RE_CAPSEQ, RE_CARD, RE_CF, RE_CLI, RE_CODE1, RE_CODE2, RE_CONN, RE_D_COMPACT, RE_D_DMY, RE_D_EPOCH, RE_D_ISO, RE_D_TEXT, RE_EMAIL, RE_ENTROPY, RE_HASH, RE_HEXBLOB, RE_HEXCOLON, RE_HOST, RE_IBAN, RE_IKV, RE_INSERT, RE_IPMASK, RE_IPV4, RE_IPV6, RE_JOINED_NAME, RE_LKV, RE_MAC, RE_NUM, RE_PATH, RE_PEM, RE_PHONE, RE_PIVA, RE_QKV, RE_SQLPW, RE_SQLSTR, RE_TIME, RE_TITLE, RE_TOKENS, RE_UUID, RE_WORD, RE_YEAR
 from .terms import term_patterns
 from .textio import Cancelled, chunk_stream, line_starts
+
+_POOL = {"pool": None, "n": 0}
+
+
+def pool_size():
+    """Processi per il rilevamento in parallelo: un core resta libero per la sostituzione (e per la GUI)."""
+    return max(0, min(6, _cpus() - 1))
+
+
+def detect_pool():
+    """Pool di processi (avvio 'spawn': sicuro con la GUI e con l'exe di PyInstaller) oppure None."""
+    n = pool_size()
+    if n < 2 or os.environ.get("PA_NO_POOL"):
+        return None
+    if _POOL["pool"] is not None:
+        return _POOL["pool"]
+    try:
+        import concurrent.futures as cf
+        import multiprocessing as mp
+        _POOL["pool"] = cf.ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn"))
+        atexit.register(lambda: _POOL["pool"] and _POOL["pool"].shutdown(wait=False, cancel_futures=True))
+        return _POOL["pool"]
+    except Exception:
+        return None
+
+
+_WORKER_ANON = []
+
+
+def _detect_worker(args):
+    """Eseguita in un processo figlio: solo rilevamento (nessuno stato condiviso)."""
+    text, opts, custom_lines = args
+    if not _WORKER_ANON:
+        _WORKER_ANON.append(Anonymizer())
+    return _WORKER_ANON[0]._detect(text, opts, custom_lines)
+
 
 class Anonymizer:
     def __init__(self):
@@ -185,6 +224,15 @@ class Anonymizer:
                     continue
                 if shannon(v) >= 3.4:
                     add(m.start(), m.end(), "secret", P["entropy"])
+        if o.get("blobs"):
+            for m in RE_BASIC.finditer(text):
+                add(m.start(1), m.end(1), "b64", P["token"], "basic")
+            for m in RE_B64.finditer(text):
+                if b64_plausible(m.group()):
+                    add(m.start(), m.end(), "b64", P["blob"])
+            for rx in (RE_HEXBLOB, RE_HEXCOLON):
+                for m in rx.finditer(text):
+                    add(m.start(), m.end(), "hexblob", P["blob"])
         if o.get("codes"):
             for rx in (RE_CODE1, RE_CODE2):
                 for m in rx.finditer(text):
@@ -416,7 +464,7 @@ class Anonymizer:
 
     # -- API pubblica ----------------------------------------------------------
     def run(self, text, opts, custom="", ignore="", reset=False, scope=None, force=None,
-            protect=None, light=False):
+            protect=None, light=False, pre=None):
         """scope:   [(start, end)] -> il rilevamento automatico vale solo li' (resto intatto)
         force:   [(start, end)] -> queste parti vengono sempre sostituite
         protect: [(start, end)] -> queste parti non vengono mai toccate"""
@@ -432,7 +480,7 @@ class Anonymizer:
         self.faker.num_opts = {**DEFAULT_NUM, **(opts.get("num") or {})}
         self.faker.placeholders = bool(opts.get("placeholders"))
         ign = {w.strip().lower() for w in ignore.splitlines() if w.strip()}
-        ms = self._detect(text, opts, custom.splitlines())
+        ms = pre if pre is not None else self._detect(text, opts, custom.splitlines())
         ms = [m for m in ms if text[m.start:m.end].lower() not in ign]
 
         def merged(ranges):
@@ -476,7 +524,10 @@ class Anonymizer:
         pieces, items, pos, outlen = [], [], 0, 0
         for m in acc:
             orig = text[m.start:m.end]
-            fake = self.faker.fake(m.cat, orig)
+            if m.cat == "b64" and opts.get("blob_decode") and not self.faker.placeholders:
+                fake = self._fake_b64(orig, m.extra, opts, custom, ignore)
+            else:
+                fake = self.faker.fake(m.cat, orig)
             if m.cat == "num" and re.match(r"[.,]\d", text[m.end:m.end + 2]):
                 self.faker.glued.add(fake.lower())
             pieces.append(text[pos:m.start])
@@ -491,6 +542,39 @@ class Anonymizer:
     def restore(self, text, numbers=True, stats=None):
         return self.faker.restore(text, numbers, stats)
 
+    _b64_depth = 0
+
+    def _fake_b64(self, orig, extra, opts, custom, ignore):
+        """Falso per un blob base64: se contiene testo leggibile lo si anonimizza dentro e si ricodifica
+        (stessa variante e padding); il blob intero e' registrato nella mappatura, quindi il ripristino lo riporta all'originale."""
+        f = self.faker
+        key = ("b64", orig)
+        if key in f.map:
+            return f.map[key]
+        dec = b64_decode_text(orig) if self._b64_depth < 3 else None
+        if dec is None:
+            return f.fake("b64", orig)
+        txt, urlsafe, pad = dec
+        if extra == "basic" and ":" in txt:
+            u, pw = txt.split(":", 1)
+            new = f.fake("user", u) + ":" + f.fake("secret", pw)
+        else:
+            save = (f.text_l, f.text_nums)
+            self._b64_depth += 1
+            try:
+                new = self.run(txt, opts, custom, ignore, light=True).text
+            finally:
+                self._b64_depth -= 1
+                f.text_l, f.text_nums = save
+        if new == txt:
+            return orig                                  # contenuto innocuo: il blob resta com'e'
+        enc = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(new.encode("utf-8")).decode()
+        enc = enc if pad else enc.rstrip("=")
+        f.map[key] = enc
+        f.reverse[enc.lower()] = (orig, "b64")
+        f.rows.append(("b64", orig, enc))
+        return enc
+
     def merge_state(self, st):
         return self.faker.merge_state(st)
 
@@ -502,19 +586,63 @@ class Anonymizer:
         if reset:
             self.reset()
         counts = Counter()
-        for chunk, frac in chunk_stream(blocks):
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            res = self.run(chunk, opts, custom, ignore, light=True)
+        pool, pending, n_chunk = None, [], 0
+        det_opts = {k: v for k, v in opts.items()}
+        custom_lines = custom.splitlines()
+
+        def finish(chunk, frac, res):
             sink(res.text)
             if index is not None:
                 index.add_chunk(chunk, res)
             counts.update(it.cat for it in res.items)
             if progress:
                 progress(frac)
+
+        def drain(upto):
+            """Elabora, nell'ordine, i blocchi il cui rilevamento e' pronto (la sostituzione resta sequenziale)."""
+            nonlocal pool
+            while len(pending) > upto:
+                chunk, frac, fut = pending.pop(0)
+                pre = None
+                try:
+                    pre = fut.result()
+                except Cancelled:
+                    raise
+                except Exception:                      # pool rotto: si prosegue in un solo processo
+                    pool = None
+                    self._pool_off = True
+                finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True, pre=pre))
+        try:
+            for chunk, frac in chunk_stream(blocks):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                n_chunk += 1
+                if pool is None and n_chunk > 2 and not self._pool_off and not opts.get("spacy"):
+                    pool = detect_pool()
+                    self._pool_off = pool is None
+                if pool is not None:
+                    try:
+                        pending.append((chunk, frac, pool.submit(_detect_worker, (chunk, det_opts, custom_lines))))
+                    except Exception:
+                        pool = None
+                        self._pool_off = True
+                        drain(0)
+                        finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True))
+                        continue
+                    drain(max(1, pool_size() + 1))
+                else:
+                    drain(0)
+                    finish(chunk, frac, self.run(chunk, opts, custom, ignore, light=True))
+            drain(0)
+        except BaseException:
+            for _c, _f, fut in pending:
+                fut.cancel()
+            raise
         if progress:
             progress(1.0)
         return counts
+
+    _pool_off = False
 
 
     # -- verifica finale ---------------------------------------------------------

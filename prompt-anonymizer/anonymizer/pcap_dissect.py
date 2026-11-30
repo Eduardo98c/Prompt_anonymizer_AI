@@ -29,7 +29,7 @@ PORT_NAMES = {20: "FTP-data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53
 
 
 TEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 587: "SMTP", 110: "POP3", 143: "IMAP", 119: "NNTP",
-              514: "Syslog", 6667: "IRC", 5060: "SIP"}
+              514: "Syslog", 6667: "IRC", 5060: "SIP", 1900: "SSDP", 5061: "SIP"}
 
 
 def _ip4(b):

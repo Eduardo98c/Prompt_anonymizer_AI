@@ -1,0 +1,45 @@
+{
+ "ip": [
+  "192.168.50.23",
+  "203.0.113.77",
+  "192.168.50.1",
+  "198.51.100.25",
+  "198.51.100.40",
+  "10.20.30.40",
+  "2a02:2f0a:abcd::10",
+  "2a02:2f0a:abcd::99"
+ ],
+ "mac": [
+  "aa:bb:cc:11:22:33",
+  "00:11:22:33:44:55",
+  "de:ad:be:ef:00:01"
+ ],
+ "host": [
+  "intranet.acme-corp.it",
+  "srv-fatture.acme-corp.it",
+  "mail.acme-corp.it",
+  "WORKSTATION-MARIO",
+  "BILLING01",
+  "Mario-PC"
+ ],
+ "user": [
+  "mario.rossi",
+  "luca.bianchi@acme-corp.it",
+  "svc_backup"
+ ],
+ "secret": [
+  "S3cretPass!",
+  "tok_9f8e7d6c5b4a",
+  "sessionid=abcdef123456",
+  "Zm9vOmJhcg==",
+  "pubcommunity",
+  "Sup3rSegreta#9",
+  "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYXJpbyJ9.c2lnbmF0dXJl",
+  "AKIAIOSFODNN7EXAMPLE"
+ ],
+ "other": [
+  "IT-FATT-2024",
+  "Mario Rossi",
+  "IT60X0542811101000000123456"
+ ]
+}

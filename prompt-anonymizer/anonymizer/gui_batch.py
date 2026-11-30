@@ -137,7 +137,9 @@ if tk is not None:
             self.cancel_btn.pack(side="left", padx=6)
             self.open_btn = ttk.Button(btns, text="📂 Apri cartella di output", command=self.open_out, state="disabled")
             self.open_btn.pack(side="left")
-            ttk.Button(btns, text="Salva sessione (mappatura)…", command=app.save_session).pack(side="left", padx=6)
+            ttk.Button(btns, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
+            ttk.Button(btns, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left")
+            ttk.Checkbutton(btns, text="Salva la sessione al termine", variable=app.sess_auto).pack(side="left", padx=8)
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
@@ -246,8 +248,9 @@ if tk is not None:
             for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
                                                      else 1, "units"))
-            for i, (k, lab) in enumerate((("engine", "Motore"), ("detail", "Livello di dettaglio"),
-                                          ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti"))):
+            for i, (k, lab) in enumerate((("engine", "Motore"), ("zeek", "Zeek (analisi aggiuntiva)"),
+                                          ("detail", "Livello di dettaglio"), ("time", "Tempi"),
+                                          ("unknown", "Contenuti non riconosciuti"))):
                 fr = ttk.Frame(inner)
                 fr.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16), pady=(0, 4))
                 ttk.Label(fr, text=lab).pack(anchor="w")
@@ -261,10 +264,10 @@ if tk is not None:
                 v = tk.BooleanVar(value=False)
                 v.trace_add("write", lambda *_a: self._pcap_changed())
                 self.pc_vars[k] = v
-                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=2 + i // 2, column=i % 2, sticky="w",
+                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=3 + i // 2, column=i % 2, sticky="w",
                                                                          padx=(0, 16))
             ttk.Button(inner, text="Regole e liste avanzate PCAP…", command=self._open_pcap_win).grid(
-                row=2 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
+                row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
             ttk.Label(inner, style="Muted.TLabel", wraplength=420, justify="left", text=(
                 "«Molto dettagliato» produce report molto lunghi. Dopo l'elaborazione la colonna «Copertura pcap» "
                 "dice quanto del file originale è nel report.")).grid(row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2,
@@ -401,6 +404,9 @@ if tk is not None:
                 return
             opts, custom, ignore, pcap_cfg = self._params()
             reset = not app.persist.get()
+            if not app.ensure_session_password(self):
+                self.info.set("Annullato: serve la password per cifrare la sessione (o disattiva la cifratura).")
+                return
             exe = find_tshark(app.tshark_path)
             self.cancel_ev, self.q = threading.Event(), queue.Queue()
             self.running, app.busy = True, True
@@ -525,7 +531,13 @@ if tk is not None:
                 except OSError:
                     pass
             app._refresh_map()
-            app.status.set("Cartella elaborata. La mappatura è in memoria: salva la sessione se ti serve dopo.")
+            msg = ""
+            if done_ok:
+                msg = app.autosave_session("cartella", os.path.basename(self.src_var.get().rstrip("/\\")),
+                                           self.dst_var.get() if os.path.isdir(self.dst_var.get()) else None)
+            app.status.set("Cartella elaborata. " + (msg or "La mappatura e' in memoria: apri «Sessioni» per salvarla."))
+            if msg:
+                self.eta.set(f"Output: {self.dst_var.get()}  ·  {msg}")
 
         def open_out(self):
             d = self.dst_var.get()

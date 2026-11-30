@@ -40,10 +40,13 @@ def _derive(password, salt, iters):
     return k[:32], k[32:]
 
 
-def session_dumps(state, password=None):
-    """Stato del Faker -> testo JSON (cifrato se password non vuota)."""
-    payload = {"format": SESSION_FORMAT, "version": 1,
-               "created": time.strftime("%Y-%m-%d %H:%M:%S"), "state": state}
+def session_dumps(state, password=None, meta=None):
+    """Stato del Faker -> testo JSON (cifrato se password non vuota). meta: tipo (pcap/cartella/testo), origine…
+    L'origine (nome del file) resta dentro la parte cifrata; in chiaro solo tipo, data e numero di voci."""
+    meta = dict(meta or {})
+    meta["created"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    meta["entries"] = len(state.get("rows", []))
+    payload = {"format": SESSION_FORMAT, "version": 1, "created": meta["created"], "meta": meta, "state": state}
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     if not password:
         return json.dumps(payload, ensure_ascii=False, indent=1)
@@ -52,11 +55,31 @@ def session_dumps(state, password=None):
     ct = _keystream_xor(ke, nonce, zlib.compress(raw, 6))
     head = {"format": SESSION_FORMAT, "version": 1, "encrypted": True,
             "kdf": "pbkdf2-sha256", "iterations": KDF_ITER, "cipher": "hmac-sha256-ctr+zlib",
-            "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode()}
+            "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode(),
+            "kind": str(meta.get("kind", ""))[:20], "entries": meta["entries"], "created_at": meta["created"]}
     mac = hmac.new(km, json.dumps(head, sort_keys=True).encode() + ct, hashlib.sha256).digest()
     head["ciphertext"] = base64.b64encode(ct).decode()
     head["mac"] = base64.b64encode(mac).decode()
     return json.dumps(head, indent=1)
+
+
+def session_info(text):
+    """Dati leggibili senza password: {encrypted, kind, entries, created, source}. None se non e' una sessione."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(d, list):
+        return {"encrypted": False, "kind": "mappatura", "entries": len(d), "created": "", "source": ""}
+    if not isinstance(d, dict) or d.get("format") != SESSION_FORMAT:
+        return None
+    if d.get("encrypted"):
+        return {"encrypted": True, "kind": str(d.get("kind", "")), "entries": int(d.get("entries", 0) or 0),
+                "created": str(d.get("created_at", "")), "source": ""}
+    m = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+    st = d.get("state") if isinstance(d.get("state"), dict) else {}
+    return {"encrypted": False, "kind": str(m.get("kind", "")), "created": str(m.get("created", d.get("created", ""))),
+            "entries": int(m.get("entries", len(st.get("rows", [])))), "source": str(m.get("source", ""))}
 
 
 def session_is_encrypted(text):

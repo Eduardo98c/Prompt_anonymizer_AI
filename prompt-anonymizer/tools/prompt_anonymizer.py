@@ -34,6 +34,7 @@ import codecs
 import datetime
 import functools
 import hashlib
+import heapq
 import hmac
 import importlib
 import ipaddress
@@ -44,11 +45,13 @@ import queue
 import random
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import string
 import struct
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -185,7 +188,9 @@ def _iban_num(s):
 
 def iban_ok(s):
     s = s.replace(" ", "").upper()
-    return 15 <= len(s) <= 34 and _iban_num(s[4:] + s[:4]) % 97 == 1
+    if not (15 <= len(s) <= 34 and s.isascii() and s.isalnum()):      # caratteri non ASCII: non e' un IBAN
+        return False
+    return _iban_num(s[4:] + s[:4]) % 97 == 1
 
 
 _CF_ODD = [1, 0, 5, 7, 9, 13, 15, 17, 19, 21, 2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 16, 10, 22,
@@ -350,6 +355,7 @@ RE_TITLE = re.compile(
     r"(?i)\b(?:Sig|Sigg|Signor|Signora|Signorina|Dott|Dottor|Dottoressa|Ing|Avv|Prof|Professor|"
     r"Geom|Rag|Arch|Mr|Mrs|Ms|Miss|Dr|Don|Cav|Egr|Spett)\.?(?:ssa|ra|na)?\.?[ \t]*$")
 _CAP = r"[A-ZÀ-Ý](?:['’]?[A-Za-zÀ-ÿ])+"
+RE_JOINED_NAME = re.compile(r"(?<![A-Za-z])([A-Za-z]{3,})([_.\-])(?=([A-Za-z]{3,})(?![A-Za-z]))")
 RE_CAPSEQ = re.compile(r"(?<![\w@./\-])" + _CAP + r"(?:[ \t]+" + _CAP + r"){0,3}(?![\w@])")
 RE_WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 
@@ -482,8 +488,14 @@ def key_category(key):
             continue
         if cat in ("fullname", "first", "last") and any(w in NON_PERSON for w in words):
             continue
+        if cat in ("user", "fullname", "first", "last") and "agent" in words:      # User-Agent non e' una persona
+            continue
         return cat
     return None
+
+
+def is_stop_word(t):
+    return t in STOP
 
 
 def person_shape(v):
@@ -518,6 +530,7 @@ class Faker:
         self.num_opts = dict(DEFAULT_NUM)
         self.ipmap = {}     # prefisso IPv4 originale -> ottetto falso
         self.ipused = {}    # prefisso IPv4 falso -> ottetti gia' usati
+        self.avoid = frozenset()    # IP originali da non usare come falsi (es. tutti quelli di una cattura)
         self.text_nums = set()
         self.glued = set()   # falsi numerici seguiti dai decimali originali (modo "solo intera")
         self.loaded = False            # True se la mappatura arriva da una sessione caricata
@@ -622,6 +635,10 @@ class Faker:
             f = self._ph(label)
         else:
             f = self._gen(cat, orig)
+            for _ in range(40):
+                if f.lower() not in self.reverse or cat in ("ipmask", "num"):
+                    break
+                f = self._gen(cat, orig)
         self.map[key] = f
         self.reverse[f.lower()] = (orig, cat)
         self.rows.append((cat, orig, f))
@@ -663,7 +680,46 @@ class Faker:
         self.placeholders = bool(st.get("placeholders"))
         self.loaded = True
 
-    def restore(self, text, numbers=True):
+    def duplicates(self):
+        """Falsi assegnati a piu' originali (ripristino ambiguo): {falso: [originali]}. Vuoto = mappatura sana."""
+        seen = {}
+        for _cat, orig, fake in self.rows:
+            seen.setdefault(fake.lower(), []).append(orig)
+        return {f: o for f, o in seen.items() if len(set(o)) > 1}
+
+    def merge_state(self, st):
+        """Aggiunge a questa mappatura le voci di un'altra sessione senza toccare quelle gia' presenti.
+        Un conflitto (stesso originale con falso diverso, o stesso falso per originali diversi) tiene la voce
+        attuale. Restituisce (aggiunte, conflitti)."""
+        other = Faker()
+        other.import_state(st)
+        added = conflicts = 0
+        for cat, orig, fake in other.rows:
+            key = ("name", orig.lower()) if cat == "name" else (cat, orig.lower() if cat in LOWER_KEY else orig)
+            if key in self.map:
+                if self.map[key] != fake:
+                    conflicts += 1
+                continue
+            if fake.lower() in self.reverse:
+                conflicts += 1
+                continue
+            self.map[key] = fake
+            self.reverse[fake.lower()] = ((orig.title() if orig.isupper() else orig) if cat == "name" else orig, cat)
+            self.rows.append((cat, orig, fake))
+            added += 1
+        self.glued |= other.glued
+        for k, v in other.counter.items():
+            self.counter[k] = max(self.counter[k], v)
+        for k, v in other.ph_counter.items():
+            self.ph_counter[k] = max(self.ph_counter[k], v)
+        for k, v in other.ipmap.items():
+            self.ipmap.setdefault(k, v)
+        for k, v in other.ipused.items():
+            self.ipused.setdefault(k, set()).update(v)
+        return added, conflicts
+
+    def restore(self, text, numbers=True, stats=None):
+        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
         fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
         if not fakes:
             return text
@@ -676,6 +732,8 @@ class Faker:
         fakes.sort(key=len, reverse=True)
 
         def rep(m):
+            if stats is not None:
+                stats[0] += 1
             orig, cat = self.reverse[m.group().lower()]
             if cat == "name" and not m.group().startswith("["):
                 g = m.group()
@@ -688,13 +746,24 @@ class Faker:
         # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
         # per quelli (self.glued) il lookahead sui decimali non si applica.
         # Con mappature enormi la regex unica sarebbe lentissima da compilare: a gruppi.
-        out = text
+        hits = []
         for k in range(0, len(fakes), 3000):
             alts = [re.escape(f) + (r"(?![\w])" if f in self.glued else r"(?![\w])(?![.,]\d)")
                     for f in fakes[k:k + 3000]]
             pat = re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")", re.I)
-            out = pat.sub(rep, out)
-        return out
+            hits.extend(pat.finditer(text))          # tutti sul testo di partenza: un valore ripristinato
+        if not hits:                                 # non puo' essere riletto come falso di un altro gruppo
+            return text
+        hits.sort(key=lambda m: (m.start(), -(m.end() - m.start())))
+        out, pos = [], 0
+        for m in hits:
+            if m.start() < pos:
+                continue
+            out.append(text[pos:m.start()])
+            out.append(rep(m))
+            pos = m.end()
+        out.append(text[pos:])
+        return "".join(out)
 
     # -- numeri, date, orari ---------------------------------------------------
     def _fake_num(self, orig):
@@ -865,6 +934,34 @@ class Faker:
             out.append(f)
         return out
 
+    def _ip_taken(self, f):
+        """Un IP falso non deve ripetere un falso gia' dato, ne' un originale gia' mappato o da evitare."""
+        return f.lower() in self.reverse or ("ip", f) in self.map or f in self.avoid
+
+    def _ip_overflow(self, parts):
+        """Falso unico quando la gerarchia per prefissi ha esaurito lo spazio (molti IP): privato resta privato,
+        pubblico va in 198.18.0.0/15 poi 100.64.0.0/10 (intervalli riservati, mai usati da host reali)."""
+        r = self.rng
+        a, b = parts[0], parts[1]
+        priv = a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+        for k in range(2000):
+            if priv:
+                c = r.choice(self._IP_POOL.get(a, (10, 172, 192)))
+                f = (f"{c}.{r.randint(16, 31)}" if c == 172 else "192.168" if c == 192 else f"10.{r.randint(0, 255)}")
+            elif k < 1200:
+                f = f"198.{r.choice((18, 19))}"
+            else:
+                f = f"100.{r.randint(64, 127)}"
+            f = f"{f}.{r.randint(0, 255)}.{r.randint(1, 254)}"
+            if not self._ip_taken(f):
+                return f
+        n = 0                                        # spazio quasi pieno: scansione ordinata
+        while True:
+            n += 1
+            f = f"100.{64 + (n >> 16) % 64}.{(n >> 8) & 255}.{n & 255 or 1}"
+            if not self._ip_taken(f):
+                return f
+
     def _pick_octet(self, i, v, out):
         r = self.rng
         if i == 0:
@@ -885,7 +982,8 @@ class Faker:
             f = r.randint(lo, hi)
             if f in used:
                 continue
-            if i == 3 and ".".join(map(str, out + [f])) in self.text_l:
+            if i == 3 and (".".join(map(str, out + [f])) in self.text_l or
+                           ".".join(map(str, out + [f])) in self.avoid):
                 continue
             break
         used.add(f)
@@ -922,7 +1020,9 @@ class Faker:
             toks = orig.split(".")
             if len(toks) != 4 or not all(t.isdigit() and int(t) < 256 for t in toks):
                 return self._gen("code", orig)         # «IP» malformato (es. campo corrotto di un pcap)
-            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in toks]))
+            parts = [int(t) for t in toks]
+            f = ".".join(str(x) for x in self._fake_ip_parts(parts))
+            return self._ip_overflow(parts) if self._ip_taken(f) else f
         if cat == "ipmask":
             toks = orig.split(".")
             fp = self._fake_ip_parts([int(t) if t.isdigit() else None for t in toks])
@@ -964,6 +1064,8 @@ class Faker:
             return self._unique(g)
         if cat == "iban":
             compact = orig.replace(" ", "")
+            if not (compact.isascii() and compact.isalnum() and len(compact) >= 6):
+                return self._gen("code", orig)                      # non e' un vero IBAN (byte spuri in un pcap/file corrotto)
             cc = compact[:2]
 
             def g():
@@ -1087,10 +1189,13 @@ def _derive(password, salt, iters):
     return k[:32], k[32:]
 
 
-def session_dumps(state, password=None):
-    """Stato del Faker -> testo JSON (cifrato se password non vuota)."""
-    payload = {"format": SESSION_FORMAT, "version": 1,
-               "created": time.strftime("%Y-%m-%d %H:%M:%S"), "state": state}
+def session_dumps(state, password=None, meta=None):
+    """Stato del Faker -> testo JSON (cifrato se password non vuota). meta: tipo (pcap/cartella/testo), origine…
+    L'origine (nome del file) resta dentro la parte cifrata; in chiaro solo tipo, data e numero di voci."""
+    meta = dict(meta or {})
+    meta["created"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    meta["entries"] = len(state.get("rows", []))
+    payload = {"format": SESSION_FORMAT, "version": 1, "created": meta["created"], "meta": meta, "state": state}
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     if not password:
         return json.dumps(payload, ensure_ascii=False, indent=1)
@@ -1099,11 +1204,31 @@ def session_dumps(state, password=None):
     ct = _keystream_xor(ke, nonce, zlib.compress(raw, 6))
     head = {"format": SESSION_FORMAT, "version": 1, "encrypted": True,
             "kdf": "pbkdf2-sha256", "iterations": KDF_ITER, "cipher": "hmac-sha256-ctr+zlib",
-            "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode()}
+            "salt": base64.b64encode(salt).decode(), "nonce": base64.b64encode(nonce).decode(),
+            "kind": str(meta.get("kind", ""))[:20], "entries": meta["entries"], "created_at": meta["created"]}
     mac = hmac.new(km, json.dumps(head, sort_keys=True).encode() + ct, hashlib.sha256).digest()
     head["ciphertext"] = base64.b64encode(ct).decode()
     head["mac"] = base64.b64encode(mac).decode()
     return json.dumps(head, indent=1)
+
+
+def session_info(text):
+    """Dati leggibili senza password: {encrypted, kind, entries, created, source}. None se non e' una sessione."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(d, list):
+        return {"encrypted": False, "kind": "mappatura", "entries": len(d), "created": "", "source": ""}
+    if not isinstance(d, dict) or d.get("format") != SESSION_FORMAT:
+        return None
+    if d.get("encrypted"):
+        return {"encrypted": True, "kind": str(d.get("kind", "")), "entries": int(d.get("entries", 0) or 0),
+                "created": str(d.get("created_at", "")), "source": ""}
+    m = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+    st = d.get("state") if isinstance(d.get("state"), dict) else {}
+    return {"encrypted": False, "kind": str(m.get("kind", "")), "created": str(m.get("created", d.get("created", ""))),
+            "entries": int(m.get("entries", len(st.get("rows", [])))), "source": str(m.get("source", ""))}
 
 
 def session_is_encrypted(text):
@@ -1860,6 +1985,17 @@ class Anonymizer:
                     break
 
     def _detect_names(self, text, add):
+        # nome_cognome / nome.cognome / nome-cognome (nomi di file, percorsi, account): entrambe le parti note
+        for m in RE_JOINED_NAME.finditer(text):
+            a, sep, b = m.group(1), m.group(2), m.group(3)
+            ta, tb = a.title(), b.title()
+            if is_stop_word(ta) or is_stop_word(tb):
+                continue
+            ka, kb = ta in FIRST_NAMES, tb in FIRST_NAMES
+            la, lb = ta in LAST_NAMES, tb in LAST_NAMES
+            if (ka and (kb or lb)) or (la and kb):
+                add(m.start(1), m.end(1), "first" if ka else "last", P["names"])
+                add(m.start(3), m.end(3), "last" if (lb or not kb) else "first", P["names"])
         for m in RE_CAPSEQ.finditer(text):
             toks = [(t.group(), m.start() + t.start(), m.start() + t.end())
                     for t in RE_WORD.finditer(m.group())]
@@ -1933,10 +2069,23 @@ class Anonymizer:
         ms = self._detect(text, opts, custom.splitlines())
         ms = [m for m in ms if text[m.start:m.end].lower() not in ign]
 
-        def overlaps(m, ranges):
-            return any(m.start < e and m.end > s for s, e in ranges)
+        def merged(ranges):
+            """Intervalli ordinati e uniti: il controllo di sovrapposizione diventa logaritmico (pcap con migliaia di span)."""
+            out = []
+            for a, b in sorted((r[0], r[1]) for r in ranges):
+                if out and a <= out[-1][1]:
+                    out[-1][1] = max(out[-1][1], b)
+                else:
+                    out.append([a, b])
+            return [x[0] for x in out], [x[1] for x in out]
+
+        def overlaps(m, rng):
+            starts, ends = rng
+            i = bisect.bisect_left(starts, m.end) - 1          # ultimo intervallo che inizia prima della fine di m
+            return i >= 0 and ends[i] > m.start
         if scope:
-            ms = [m for m in ms if overlaps(m, scope)]
+            scope_m = merged(scope)
+            ms = [m for m in ms if overlaps(m, scope_m)]
         for fr in force or []:
             s, e = max(0, fr[0]), min(len(text), fr[1])
             fcat = fr[2] if len(fr) > 2 else "custom"
@@ -1947,7 +2096,8 @@ class Anonymizer:
             if e > s:
                 ms.append(Match(s, e, fcat, -1, None))
         if protect:
-            ms = [m for m in ms if not overlaps(m, protect)]
+            prot_m = merged(protect)
+            ms = [m for m in ms if not overlaps(m, prot_m)]
         ms.sort(key=lambda m: (m.prio, -(m.end - m.start), m.start))
         taken = bytearray(len(text))
         acc = []
@@ -1972,8 +2122,11 @@ class Anonymizer:
         pieces.append(text[pos:])
         return Result("".join(pieces), items)
 
-    def restore(self, text, numbers=True):
-        return self.faker.restore(text, numbers)
+    def restore(self, text, numbers=True, stats=None):
+        return self.faker.restore(text, numbers, stats)
+
+    def merge_state(self, st):
+        return self.faker.merge_state(st)
 
     def process(self, blocks, sink, opts, custom="", ignore="", reset=False, progress=None,
                 cancel=None, index=None):
@@ -2127,6 +2280,187 @@ def save_config(data, path=None):
 # Un profilo = spunte + opzioni dei numeri + termini da sostituire + valori da non toccare.
 DEFAULT_PROFILE_NAME = "Predefinito"
 MAX_PROFILE_NAME = 40
+# @module: session_store | Libreria di sessioni di mappatura su disco (salvataggio automatico, elenco, unione) e ripristino di cartelle
+# ---- libreria di sessioni -----------------------------------------------------------------------------------------
+SESSION_DIRNAME = "sessioni"
+SESSION_KINDS = {"pcap": "PCAP", "cartella": "Cartella", "testo": "Testo", "mappatura": "Mappatura", "": "-"}
+AUTO_SESSION_FILE = "_sessione_mappatura.json"          # copia accanto all'output di una cartella
+
+
+def sessions_dir(create=True):
+    d = os.path.join(os.path.dirname(os.path.abspath(config_path())), SESSION_DIRNAME)
+    if create:
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
+    return d
+
+
+def _slug(s, n=40):
+    s = re.sub(r"[^\w.-]+", "_", os.path.splitext(os.path.basename(str(s)))[0] if s else "", flags=re.U).strip("._")
+    return s[:n]
+
+
+def session_write(path, state, password=None, meta=None):
+    """Scrive la sessione in modo atomico."""
+    data = session_dumps(state, password or None, meta)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    return path
+
+
+def session_unique_path(directory, label):
+    base = re.sub(r"[^\w .()+-]+", "_", label, flags=re.U).strip(" .") or "sessione"
+    path = os.path.join(directory, base + ".json")
+    k = 2
+    while os.path.exists(path):
+        path = os.path.join(directory, f"{base} ({k}).json")
+        k += 1
+    return path
+
+
+def session_default_label(kind, source, encrypted):
+    """Con la cifratura il nome del file originale non finisce nel nome della sessione (sarebbe in chiaro)."""
+    ts = time.strftime("%Y-%m-%d_%H%M")
+    parts = [kind or "sessione"]
+    if source and not encrypted and _slug(source):
+        parts.append(_slug(source))
+    return "_".join(parts + [ts])
+
+
+def session_autosave(state, kind, source="", password=None, extra_dir=None, directory=None):
+    """Salva la mappatura nella libreria (e, se extra_dir, anche accanto all'output). Restituisce i percorsi scritti.
+    Se la mappatura e' vuota non scrive nulla."""
+    if not state.get("rows"):
+        return []
+    meta = {"kind": kind, "source": source}
+    out = []
+    d = directory or sessions_dir()
+    out.append(session_write(session_unique_path(d, session_default_label(kind, source, bool(password))), state,
+                             password, meta))
+    if extra_dir and password:                     # accanto all'output solo se cifrata: la cartella potrebbe essere condivisa
+        out.append(session_write(os.path.join(extra_dir, AUTO_SESSION_FILE), state, password, meta))
+    return out
+
+
+def session_list(directory=None):
+    """Sessioni della libreria, le piu' recenti prima: dict(path, name, kind, created, entries, encrypted, size, source)."""
+    d = directory or sessions_dir(False)
+    res = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return res
+    for fn in names:
+        if not fn.lower().endswith(".json"):
+            continue
+        path = os.path.join(d, fn)
+        try:
+            st = os.stat(path)
+            if st.st_size > 200_000_000:
+                continue
+            with open(path, "r", encoding="utf-8") as fh:
+                info = session_info(fh.read())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if info is None:
+            continue
+        info.update(path=path, name=fn[:-5], size=st.st_size, mtime=st.st_mtime)
+        if not info["created"]:
+            info["created"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
+        res.append(info)
+    res.sort(key=lambda x: x["mtime"], reverse=True)
+    return res
+
+
+def session_state_from_file(path, password=None):
+    """Legge una sessione da file. Solleva SessionError (password mancante/errata, file non valido)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise SessionError(str(e)) from e
+    return session_loads(text, password)
+
+
+# ---- ripristino di file e cartelle --------------------------------------------------------------------------------
+
+
+def _is_session_file(path):
+    if not path.lower().endswith(".json"):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return SESSION_FORMAT in fh.read(600)
+    except OSError:
+        return False
+
+
+def restore_file(faker, src, dst, numbers=True, cancel=None, progress=None):
+    """Ripristina i dati originali in un file di testo (risposta dell'AI). Restituisce il numero di valori reinseriti."""
+    blocks, enc, bom, errors = open_text_source(src)
+    stats = [0]
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    tmp = dst + ".part"
+    try:
+        with open(tmp, "wb") as out:
+            out.write(bom)
+            for chunk, frac in chunk_stream(blocks):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                out.write(faker.restore(chunk, numbers, stats).encode(enc, errors))
+                if progress:
+                    progress(frac)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return stats[0]
+
+
+def restore_folder(faker, src, dst, numbers=True, cancel=None, progress=None):
+    """Ripristina tutti i file di testo di una cartella (struttura mantenuta). Restituisce
+    [(percorso relativo, 'ok' | 'saltato' | 'errore', n_valori | messaggio)]."""
+    skip_names = {BATCH_SUMMARY.lower(), AUTO_SESSION_FILE.lower()}
+    files = []
+    for root, dirs, names in os.walk(src):
+        dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(root, d)) != os.path.abspath(dst)]
+        for fn in sorted(names):
+            files.append(os.path.join(root, fn))
+    res, total = [], max(1, sum(os.path.getsize(f) for f in files if os.path.isfile(f)))
+    done = 0
+    for f in files:
+        rel = os.path.relpath(f, src)
+        size = max(1, os.path.getsize(f)) if os.path.isfile(f) else 1
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        low = os.path.basename(f).lower()
+        if low in skip_names or os.path.splitext(low)[1] in PCAP_EXTS or _looks_binary(f) or _is_session_file(f):
+            res.append((rel, "saltato", "non e' un file di testo" if low not in skip_names else "file del programma"))
+            done += size
+            continue
+        base = done
+        try:
+            n = restore_file(faker, f, os.path.join(dst, rel), numbers, cancel,
+                             (lambda fr, b=base, s=size: progress and progress((b + s * fr) / total)))
+            res.append((rel, "ok", n))
+        except Cancelled:
+            raise
+        except (OSError, ValueError) as e:
+            res.append((rel, "errore", str(e)))
+        done += size
+        if progress:
+            progress(min(1.0, done / total))
+    return res
+
+
 # @module: pcap_defs | PCAP: errori, impostazioni di default, scelte e livelli di dettaglio, sanificazione
 
 
@@ -2140,7 +2474,7 @@ class PcapError(Exception):
 PCAP_DEFAULTS = {
     "mac": True, "ip": True, "hosts": True, "users": True, "auth": True, "urls": True,
     "keep_known": False, "show_ua": True, "hex": False,
-    "engine": "auto", "detail": "normal", "time": "relative", "unknown": "ascii",
+    "engine": "auto", "detail": "normal", "time": "relative", "unknown": "ascii", "zeek": "off",
     "rules": {},          # altre regole del testo (nomi, email, SQL…): {chiave: bool}; mancante = come il profilo
 }
 # regole gia' coperte dai campi PCAP (non si ripetono nella scheda «Regole»)
@@ -2153,6 +2487,8 @@ PCAP_CHOICES = {
                ("tshark", "tshark (Wireshark)")),
     "detail": (("compact", "Compatto"), ("normal", "Normale"), ("full", "Dettagliato"),
                ("max", "Molto dettagliato (tutto, report lungo)")),
+    "zeek": (("off", "Non usare Zeek"), ("auto", "Automatico (locale, WSL o Docker)"), ("native", "Solo installazione locale"),
+             ("wsl", "Solo WSL"), ("docker", "Solo container Docker")),
     "time": (("relative", "Solo tempi relativi"), ("absolute", "Aggiungi data/ora di inizio")),
     "unknown": (("ascii", "Anteprima testo leggibile"), ("hide", "Solo dimensione, nessun contenuto")),
 }
@@ -2167,12 +2503,13 @@ PCAP_FIELD_LABELS = (
     ("show_ua", "Mostra gli User-Agent"),
     ("hex", "Mostra i primi byte in esadecimale (contenuti sconosciuti)"),
 )
+TXT_PER_FLOW = {"compact": 10, "normal": 40, "full": 100, "max": 400}
 PCAP_AUTO_PKTS = 300000      # fino a questo numero di pacchetti ricalcolo da solo al cambio delle spunte
 PCAP_DETAIL = {
     "compact": dict(flows=60, dns=40, http=40, tls=40, other=30, packets=30, previews=10, talkers=8, tshark=60),
     "normal": dict(flows=250, dns=150, http=150, tls=150, other=100, packets=150, previews=40, talkers=15, tshark=300),
     "full": dict(flows=1500, dns=800, http=800, tls=800, other=600, packets=800, previews=200, talkers=30, tshark=1500),
-    "max": dict(flows=20000, dns=6000, http=6000, tls=6000, other=4000, packets=6000, previews=1500, talkers=100,
+    "max": dict(flows=20000, dns=6000, http=6000, tls=6000, other=4000, packets=6000, previews=4000, talkers=200,
                 tshark=8000),
 }
 
@@ -2300,7 +2637,7 @@ PORT_NAMES = {20: "FTP-data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53
               5060: "SIP", 5353: "mDNS", 5355: "LLMNR", 5432: "PostgreSQL", 5900: "VNC", 6379: "Redis",
               8080: "HTTP-alt", 8443: "HTTPS-alt", 8883: "MQTTS", 9200: "Elasticsearch", 27017: "MongoDB"}
 TEXT_PORTS = {21: "FTP", 23: "Telnet", 25: "SMTP", 587: "SMTP", 110: "POP3", 143: "IMAP", 119: "NNTP",
-              514: "Syslog", 6667: "IRC", 5060: "SIP"}
+              514: "Syslog", 6667: "IRC", 5060: "SIP", 1900: "SSDP", 5061: "SIP"}
 
 
 def _ip4(b):
@@ -2695,15 +3032,25 @@ def _tls_handshake(rec, tls):
             i += 1 + body[i]
             cl = (body[i] << 8) | body[i + 1]
             tls["ciphers"] = cl // 2
+            cs_all = [(body[k] << 8) | body[k + 1] for k in range(i + 2, min(len(body) - 1, i + 2 + cl), 2)]
+            tls["cipher_list"] = [c for c in cs_all if not _is_grease(c)]
+            tls["_ver"] = ver
             i += 2 + cl
             i += 1 + body[i]
             tls["chver"] = TLS_VERSIONS.get(ver, f"0x{ver:04x}")
             if i + 2 <= len(body):
                 el = (body[i] << 8) | body[i + 1]
                 j, end = i + 2, min(len(body), i + 2 + el)
+                ext_ids, groups, pfmts = [], [], []
                 while j + 4 <= end:
                     et, elen = (body[j] << 8) | body[j + 1], (body[j + 2] << 8) | body[j + 3]
                     ed = body[j + 4:j + 4 + elen]
+                    if not _is_grease(et):
+                        ext_ids.append(et)
+                    if et == 10 and len(ed) > 2:
+                        groups = [g for g in ((ed[k] << 8) | ed[k + 1] for k in range(2, len(ed) - 1, 2)) if not _is_grease(g)]
+                    elif et == 11 and len(ed) > 1:
+                        pfmts = list(ed[1:])
                     if et == 0 and len(ed) > 5:
                         tls["sni"] = ed[5:5 + ((ed[3] << 8) | ed[4])].decode("ascii", "replace")
                     elif et == 16 and len(ed) > 2:
@@ -2718,6 +3065,10 @@ def _tls_handshake(rec, tls):
                         if vs:
                             tls["chver"] = TLS_VERSIONS.get(max(vs), f"0x{max(vs):04x}")
                     j += 4 + elen
+                tls["ext_ids"] = ext_ids
+                tls["ja3"] = hashlib.md5(",".join((str(tls["_ver"]), "-".join(map(str, tls["cipher_list"])),
+                                                   "-".join(map(str, ext_ids)), "-".join(map(str, groups)),
+                                                   "-".join(map(str, pfmts)))).encode()).hexdigest()
         elif ht == 2 and len(body) > 38:                                 # ServerHello
             ver = (body[0] << 8) | body[1]
             i = 34
@@ -2839,18 +3190,9 @@ def icmp_name(proto, t, c):
 # @module: pcap_analyzer | PCAP: tracciamento dei flussi, eventi applicativi e anomalie (PcapAnalyzer)
 
 
-_TEXT_SECRETS = (
-    (re.compile(r"^(USER|user)\s+(\S.*)$"), (None, "user")),
-    (re.compile(r"^(PASS|pass)\s+(\S.*)$"), (None, "secret")),
-    (re.compile(r"^(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2)\s+)(\S.*)$", re.I), (None, "secret")),
-    (re.compile(r"^(\S+\s+LOGIN\s+)(\S+)(\s+\S.*)?$", re.I), (None, "user")),
-)
-
-
-# ---- analisi: flussi ed eventi ----------------------------------------------------------------------------
 class PcapFlow:
     __slots__ = ("id", "proto", "a", "pa", "b", "pb", "t0", "t1", "pk", "by", "fl", "syn", "synack", "fin", "rst",
-                 "retr", "mx", "app", "host", "tls", "prev", "txt", "n_dns", "pay")
+                 "retr", "mx", "app", "host", "tls", "prev", "txt", "n_dns", "pay", "lack", "dup", "zw")
 
     def __init__(self, fid, proto, a, pa, b, pb, t):
         self.id, self.proto, self.a, self.pa, self.b, self.pb, self.t0, self.t1 = fid, proto, a, pa, b, pb, t, t
@@ -2858,6 +3200,7 @@ class PcapFlow:
         self.syn = self.synack = self.fin = self.rst = self.retr = self.prev = self.txt = self.n_dns = 0
         self.app = self.host = self.tls = None
         self.pay = 0
+        self.lack, self.dup, self.zw = [None, None], 0, 0
 
 
 SPECIAL_IPS = {"0.0.0.0", "255.255.255.255", "127.0.0.1", "::", "::1"}
@@ -2891,6 +3234,7 @@ class PcapAnalyzer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.cap = PCAP_DETAIL[cfg.get("detail", "normal")]
+        self.txt_cap = TXT_PER_FLOW[cfg.get("detail", "normal")]       # messaggi di testo (FTP/SMTP/...) per flusso
         self.t0 = self.t1 = None
         self.pkts = self.bytes = 0
         self.proto, self.links, self.unsup = Counter(), Counter(), Counter()
@@ -3023,6 +3367,16 @@ class PcapAnalyzer:
             fl.fin += 1
         if flags & 4:
             fl.rst += 1
+        win = pk.get("win")
+        if win == 0 and not flags & 6:
+            fl.zw += 1                                       # finestra a zero: il ricevente non riesce a smaltire
+        if not pl and (flags & 0x17) == 0x10:                # ACK puro
+            key = (pk.get("ack"), win)
+            if fl.lack[d] == key:
+                fl.dup += 1                                   # stesso ack/finestra, nessun dato: possibile perdita
+            fl.lack[d] = key
+        elif pl or flags & 0x17:
+            fl.lack[d] = None
         if pl:
             fl.pay += 1
             end = pk["seq"] + len(pl)
@@ -3064,7 +3418,7 @@ class PcapAnalyzer:
             return
         svc = TEXT_PORTS.get(sport) or TEXT_PORTS.get(dport)
         if printable_ratio(pl) >= 0.85 and len(pl) >= 3 and (svc or fl.txt < 4):
-            if fl.txt < 8:
+            if fl.txt < (self.txt_cap if svc else 8):
                 fl.txt += 1
                 fl.app = fl.app or svc
                 self._other(rel, fl, d, svc or "text", pl[:300].decode("latin-1"))
@@ -3125,7 +3479,7 @@ class PcapAnalyzer:
             svc = TEXT_PORTS.get(sp) or TEXT_PORTS.get(dp)
             if svc and printable_ratio(pl) >= 0.85:
                 fl.app = fl.app or svc
-                if fl.txt < 8:
+                if fl.txt < self.txt_cap:
                     fl.txt += 1
                     self._other(rel, fl, d, svc, pl[:300].decode("latin-1"))
                 return svc
@@ -3154,27 +3508,41 @@ class PcapAnalyzer:
 
     # -- fine lettura: anomalie derivate dai flussi -----------------------------------------------------------------------
     def finish(self):
-        syn_only, rst, retr, scan = 0, 0, 0, {}
+        syn_only, rst, retr, dup, zw, scan, sweep = 0, 0, 0, 0, 0, {}, {}
         for fl in self.flow_list:
             if fl.proto == "TCP":
                 if fl.syn and not fl.synack and fl.pk[1] == 0:
                     syn_only += 1
+                if fl.syn and fl.pay == 0 and sum(fl.pk) <= 4:        # tentativo di connessione senza dati: aperta o chiusa
                     s = scan.setdefault((fl.a, fl.b), set())
                     if len(s) < 100000:
                         s.add(fl.pb)
+                    sw = sweep.setdefault((fl.a, fl.pb), set())
+                    if len(sw) < 100000:
+                        sw.add(fl.b)
                 if fl.rst:
                     rst += 1
                 retr += fl.retr
+                dup += fl.dup
+                zw += fl.zw
         if syn_only:
             self.anom["TCP flows with SYN and no reply"] = syn_only
         if rst:
             self.anom["TCP flows with RST"] = rst
         if retr:
             self.anom["TCP retransmitted segments"] = retr
+        if dup:
+            self.anom["TCP duplicate ACKs (possible packet loss)"] = dup
+        if zw:
+            self.anom["TCP zero-window segments (receiver overloaded)"] = zw
         for (a, b), ports in scan.items():
             if len(ports) >= 20:
                 self.anom_ex.setdefault("possible port scan", []).append((a, b, len(ports)))
                 self.anom["possible port scan"] += 1
+        for (a, port), hosts in sweep.items():
+            if len(hosts) >= 20:
+                self.anom_ex.setdefault("possible host sweep", []).append((a, port, len(hosts)))
+                self.anom["possible host sweep"] += 1
         for ip, macs in self.arp_macs.items():
             if len(macs) > 1:
                 self.anom["ARP: same IP answered by several MACs"] += 1
@@ -3246,15 +3614,22 @@ class Rep:
         return self
 
     def marks(self, text, values, cat="host"):
-        """Scrive text e marca ogni occorrenza dei valori indicati (es. nomi trovati da tshark)."""
+        """Scrive text e marca ogni occorrenza dei valori indicati (es. nomi trovati da tshark).
+        values: lista (categoria cat) oppure dict {categoria: [valori]}."""
         lo = self.n
         self.t(text)
         low = text.lower()
-        for val in {x for x in values if x and len(x) >= 3 and self.cfg.get(_CAT_FLAG.get(cat, ""))}:
-            i = low.find(val.lower())
-            while i != -1:
-                self.spans.append((lo + i, lo + i + len(val), cat))
-                i = low.find(val.lower(), i + len(val))
+        groups = values if isinstance(values, dict) else {cat: values}
+        for c, vals in groups.items():
+            for val in sorted({x for x in vals if x and len(x) >= 3 and self.cfg.get(_CAT_FLAG.get(c, ""))}, key=len,
+                              reverse=True):
+                i = low.find(val.lower())
+                while i != -1:
+                    self.spans.append((lo + i, lo + i + len(val), c))
+                    i = low.find(val.lower(), i + len(val))
+        if self.cfg.get("auth"):
+            for m in _INFO_SECRET.finditer(text):
+                self.spans.append((lo + m.start(1), lo + m.end(1), "secret"))
         for rx, cat2, flag in ((_KV_SECRET, "secret", "auth"), (_KV_USER, "user", "users")):
             if self.cfg.get(flag):
                 for m in rx.finditer(text):
@@ -3263,6 +3638,26 @@ class Rep:
 
     def text(self):
         return "".join(self.parts)
+
+
+_RX_MAC = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
+
+
+def _addr(rep, a):
+    """Indirizzo come lo mostra tshark (IP, MAC o nome): marcato con la categoria giusta."""
+    a = a.strip()
+    if not a:
+        return rep
+    if _RX_MAC.match(a):
+        return rep.v("mac", a)
+    try:
+        ipaddress.ip_address(a)
+        return rep.v("ip", a)
+    except ValueError:
+        pass
+    if re.fullmatch(r"[\w.-]+", a) and not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})*", a):
+        return rep.v("host", a) if "." in a or "-" in a else rep.t(a)
+    return rep.t(a)
 
 
 def _hb(n):
@@ -3289,6 +3684,156 @@ def emit_url(rep, url):
     return emit_uri(rep, m.group(4) or "")
 
 
+# parole "di protocollo" che si possono lasciare leggibili nelle anteprime di contenuti non riconosciuti
+KEEP_WORDS = frozenset("""user database application_name client_encoding datestyle timezone extra_float_digits psql
+mysql_native_password caching_sha2_password sha256_password mysql_clear_password ntlmssp smb mqtt http https ssh ftp
+select insert update delete from where join order group values into set create drop alter table limit and or not null
+like count begin commit rollback ok error get post put head options auth ping pong subscribe publish connect
+login password username realm krbtgt utf8 utf8mb4 latin1 text json xml html""".split())
+_RX_CLASSES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"\d"), re.compile(r"[^\w\s]"))
+
+
+def looks_secret(tok):
+    """Sembra una password/token? (lunghezza e varieta' di caratteri)"""
+    if len(tok) < 6:
+        return False
+    k = sum(1 for rx in _RX_CLASSES if rx.search(tok))
+    return k >= 3 or (k == 2 and len(tok) >= 12 and re.search(r"\d", tok) is not None)
+
+
+_RX_SQLISH = re.compile(r"(?i)\b(?:select|insert|update|delete)\b.*\b(?:from|into|set|where)\b")
+_RX_VERSION = re.compile(r"^v?\d+(?:\.\d+)+[-\w.+~]*$")
+
+
+def _unknown_token(rep, tok):
+    core = tok.strip(",;:()[]\"'")
+    i = tok.find(core) if core else 0
+    rep.t(tok[:i])
+    low = core.lower()
+    if not core:
+        pass
+    elif low in KEEP_WORDS or len(core) <= 2 or core.isdigit() or _RX_VERSION.match(core):
+        rep.t(core)
+    elif len(core) > 1 and core[0].isalpha() and core[1:].lower() in KEEP_WORDS:
+        rep.t(core)                                         # byte di tipo + parola chiave (es. 'QSELECT')
+    elif looks_secret(core):
+        rep.v("secret", core)
+    else:
+        rep.v("code", core)
+    rep.t(tok[i + len(core):])
+
+
+def emit_unknown_text(rep, text):
+    """Testo ricavato da un contenuto non riconosciuto (spesso binario con stringhe): i pezzi non noti vengono nascosti,
+    quelli 'di protocollo' restano leggibili. I separatori non stampabili dividono i token."""
+    text = re.sub(r"[\x00-\x1f\x7f-\xff]+", " | ", text)
+    if _RX_SQLISH.search(text):                               # query SQL: struttura leggibile, valori nascosti dal motore
+        m = _RX_SQLISH.search(text)
+        st = max(0, m.start() - 1) if text[max(0, m.start() - 1):m.start()].isalpha() else m.start()
+        rep.t(text[:st])
+        return emit_text(rep, text[st:])
+    pos = 0
+    for m in re.finditer(r"[^\s|,;]+", text):
+        rep.t(text[pos:m.start()])
+        tok = m.group()
+        if "=" in tok and re.match(r"^[A-Za-z]{1,12}=", tok.lstrip("+#")):
+            k, _, v = tok.partition("=")
+            rep.t(k + "=")
+            _unknown_token(rep, v)
+        else:
+            _unknown_token(rep, tok)
+        pos = m.end()
+    rep.t(text[pos:])
+    return rep
+
+
+_RX_HELO = re.compile(r"^((?:EHLO|HELO)\s+)(\S+)", re.I)
+_RX_IMAP_LOGIN = re.compile(r'^((?:(?=[A-Za-z]*\d)[A-Za-z][A-Za-z0-9]*|\.)\s+LOGIN\s+)"?([^"\s]+)"?(\s+)"?((?:[^"\\]|\\.)*?)"?\s*$', re.I)
+_RX_SYSLOG_HOST = re.compile(r"^(<\d+>)?((?:[A-Z][a-z]{2}\s+\d+\s+[\d:]{8}|\d{4}-\d\d-\d\dT[\d:.+Z-]+)\s+)(\S+)")
+_RX_AUTHLOG = re.compile(r"(?i)(?:\b(?:for|invalid user|user|by)\s+(?:invalid user\s+)?)(?!from\b|root\b|unknown\b)([\w][\w.@\\-]{2,})(?=\s+(?:from|port|\(|ssh)|\s*$|\s*[;,])")
+_RX_PROMPT_USER = re.compile(r"(?i)(?:login|username|user name|utente)\s*:\s*$")
+_RX_PROMPT_PASS = re.compile(r"(?i)password\s*:\s*$")
+_RX_SIP_URI = re.compile(r"(sips?:)([^@;>\s]+)@")
+
+
+def emit_proto_line(rep, kind, ln, state, fid):
+    """Una riga di un protocollo testuale (SMTP, POP3, IMAP, FTP, Telnet, Syslog, SIP...): marca nomi, utenti e segreti."""
+    pr = state.get(fid)
+    state[fid] = None
+    if kind == "Telnet" and pr and ln.strip():
+        return rep.v("user" if pr == "user" else "secret", ln.strip())
+    if kind == "Telnet" or _RX_PROMPT_USER.search(ln) or _RX_PROMPT_PASS.search(ln):
+        if _RX_PROMPT_PASS.search(ln):
+            state[fid] = "secret"
+        elif _RX_PROMPT_USER.search(ln):
+            state[fid] = "user"
+    m = _RX_HELO.match(ln)
+    if m:
+        return rep.t(m.group(1)).v("host", m.group(2)).t(ln[m.end(2):])
+    m = _RX_IMAP_LOGIN.match(ln)
+    if m:
+        return rep.t(m.group(1)).v("user", m.group(2)).t(m.group(3)).v("secret", m.group(4))
+    if kind == "Syslog":
+        m = _RX_SYSLOG_HOST.match(ln)
+        if m:
+            rep.t(ln[:m.start(3)]).v("host", m.group(3))
+            ln = ln[m.end(3):]
+        pos = 0
+        for m in _RX_AUTHLOG.finditer(ln):
+            rep.t(ln[pos:m.start(1)]).v("user", m.group(1))
+            pos = m.end(1)
+        return emit_text(rep, ln[pos:])
+    if kind in ("SIP", "SSDP"):
+        pos = 0
+        for m in _RX_SIP_URI.finditer(ln):
+            rep.t(ln[pos:m.start(2)]).v("user", m.group(2))
+            pos = m.end(2)
+        ln = ln[pos:]
+        h = re.match(r"(?i)^(server|user-agent|nt|st|usn)\s*:", ln)
+        if h:
+            return rep.t(ln[:h.end()]).keep(ln[h.end():])
+        pos = 0
+        for m in re.finditer(r"SIP/\d\.\d(?:/\w+)?", ln):
+            emit_text(rep, ln[pos:m.start()])
+            rep.keep(m.group())
+            pos = m.end()
+        return emit_text(rep, ln[pos:])
+    for rx, g in _TEXT_SECRETS:
+        m = rx.match(ln)
+        if m:
+            return rep.t(ln[:m.start(2)]).v(g[1], m.group(2)).t(ln[m.end(2):])
+    return emit_text(rep, ln)
+
+
+_TEXT_SECRETS = (
+    (re.compile(r"^(USER|user)\s+(\S.*)$"), (None, "user")),
+    (re.compile(r"^(PASS|pass)\s+(\S.*)$"), (None, "secret")),
+    (re.compile(r"^(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2)\s+)(\S.*)$", re.I), (None, "secret")),
+    (re.compile(r"^((?:(?=[A-Za-z]*\d)[A-Za-z][A-Za-z0-9]*|\.)\s+LOGIN\s+)(\S+)(\s+\S.*)?$", re.I), (None, "user")),
+)
+
+
+# ---- analisi: flussi ed eventi ----------------------------------------------------------------------------
+_BENIGN_QKEYS = {"lang", "locale", "page", "p", "limit", "offset", "sort", "order", "format", "type", "view", "tab",
+                 "next", "redirect", "return", "returnurl", "callback", "debug", "v", "version", "size", "q_type",
+                 "theme", "remember", "mode", "action", "step", "per_page", "pagesize", "fields", "include"}
+
+
+def _query_value_sensitive(k, val):
+    """Il valore di un parametro URL va nascosto? Si' se la chiave lo suggerisce o se sembra un identificativo/token;
+    parametri tecnici (lang=it, page=2, next=/home) restano leggibili: servono a capire la richiesta."""
+    kl = k.lower()
+    if kl in _BENIGN_QKEYS and len(val) < 40 and not re.search(r"@|\d{6,}", val):
+        return False
+    if key_category(k) or _SECRET_HDR.search(k):
+        return True
+    if re.fullmatch(r"\d{1,4}|true|false|yes|no|on|off|asc|desc|json|xml|html|csv|[a-z]{2}(?:[-_][A-Za-z]{2})?", val):
+        return False
+    if re.fullmatch(r"/[A-Za-z0-9_/-]{0,30}", val):                 # percorso interno semplice (/home, /dashboard)
+        return False
+    return True                                                       # nel dubbio si nasconde (nomi, id, token...)
+
+
 def emit_uri(rep, uri):
     path, q, query = uri.partition("?")
     for i, seg in enumerate(path.split("/")):
@@ -3306,7 +3851,10 @@ def emit_uri(rep, uri):
             k, eq, val = kv.partition("=")
             rep.t(k + eq)
             if val:
-                rep.v("code", val)
+                if _query_value_sensitive(k, val):
+                    rep.v("code", val)
+                else:
+                    rep.keep(val)
     return rep
 
 
@@ -3325,7 +3873,7 @@ def emit_text(rep, text, form=False):
             spans.append((m.start(2), m.end(2), cat))
     if form:
         for m in re.finditer(r"([^&=\s]+)=([^&\s]*)", text):
-            if m.group(2):
+            if m.group(2) and _query_value_sensitive(m.group(1), m.group(2)):
                 spans.append((m.start(2), m.end(2), "code"))
     spans.sort()
     pos = 0
@@ -3351,7 +3899,7 @@ def _link_names(links):
     return ", ".join(names.get(k, f"link{k}") for k in links)
 
 
-COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "dns": "Richieste DNS",
+COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "flowgroups": "Flussi riassunti per servizio", "dns": "Richieste DNS",
               "http": "Messaggi HTTP", "tls": "Flussi TLS", "other": "Altri dati applicativi",
               "preview": "Payload non riconosciuti", "hosts": "Host nell'inventario"}
 
@@ -3363,7 +3911,7 @@ def _cov(cfg, key, shown, total):
         lst.append((key, min(shown, total), total))
 
 
-COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "dns": "DNS queries",
+COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "flowgroups": "flows summarized by service", "dns": "DNS queries",
                  "http": "HTTP messages", "tls": "TLS flows", "other": "other application data",
                  "preview": "unrecognized payloads", "hosts": "hosts in the inventory"}
 
@@ -3394,7 +3942,162 @@ def _cap_note(rep, shown, total, what, key=None):
         rep.t(f"… {total - shown} more {what} not shown (increase the detail level to see more)\n")
 
 
-def render_report(an, cfg, path, ts=None):
+# ---- Zeek nel report ----------------------------------------------------------------------------------------------
+# campi mostrati per i log piu' utili: (campo, tipo). Tipi: ip/host/user/secret/mac/code = da anonimizzare;
+# k = testo strutturale da non toccare; addr = IP/MAC/nome riconosciuto da solo; "" = testo libero (lo analizza il motore)
+ZEEK_SPECS = {
+    "conn": (("id.orig_h", "ip"), ("id.orig_p", "k"), ("id.resp_h", "ip"), ("id.resp_p", "k"), ("proto", "k"),
+             ("service", "k"), ("duration", "k"), ("orig_bytes", "k"), ("resp_bytes", "k"), ("conn_state", "k"),
+             ("history", "k")),
+    "dns": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("proto", "k"), ("query", "host"), ("qtype_name", "k"),
+            ("rcode_name", "k"), ("answers", "addr")),
+    "http": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("method", "k"), ("host", "host"), ("uri", ""),
+             ("status_code", "k"), ("resp_mime_types", "k"), ("username", "user"), ("password", "secret"),
+             ("referrer", ""), ("user_agent", "ua")),
+    "ssl": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("version", "k"), ("cipher", "k"), ("server_name", "host"),
+            ("next_protocol", "k"), ("established", "k"), ("ja3", "k"), ("ja3s", "k"), ("subject", ""), ("issuer", "")),
+    "x509": (("certificate.subject", ""), ("certificate.issuer", ""), ("san.dns", "host"), ("san.ip", "ip"),
+             ("certificate.not_valid_before", "k"), ("certificate.not_valid_after", "k"), ("certificate.key_type", "k"),
+             ("certificate.key_length", "k")),
+    "ssh": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("auth_success", "k"), ("auth_attempts", "k"),
+            ("client", "k"), ("server", "k"), ("direction", "k")),
+    "ftp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("user", "user"), ("password", "secret"), ("command", "k"),
+            ("arg", "code"), ("reply_code", "k"), ("reply_msg", "")),
+    "smtp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("helo", "host"), ("mailfrom", "user"), ("rcptto", "user"),
+             ("subject", ""), ("user_agent", "ua"), ("path", "addr")),
+    "ntlm": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("username", "user"), ("hostname", "host"),
+             ("domainname", "host"), ("success", "k")),
+    "kerberos": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("request_type", "k"), ("client", "user"),
+                 ("service", "host"), ("success", "k"), ("error_msg", "")),
+    "dhcp": (("mac", "mac"), ("assigned_addr", "ip"), ("client_addr", "ip"), ("server_addr", "ip"),
+             ("host_name", "host"), ("domain", "host"), ("msg_types", "k"), ("lease_time", "k")),
+    "smb_files": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("action", "k"), ("path", "host"), ("name", "code"),
+                  ("size", "k")),
+    "smb_mapping": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("path", "host"), ("service", "k")),
+    "files": (("source", "k"), ("mime_type", "k"), ("filename", "code"), ("total_bytes", "k"), ("md5", "k"),
+              ("sha1", "k"), ("tx_hosts", "ip"), ("rx_hosts", "ip")),
+    "notice": (("note", "k"), ("msg", ""), ("sub", ""), ("src", "ip"), ("dst", "ip"), ("p", "k"), ("actions", "k")),
+    "weird": (("name", "k"), ("addl", ""), ("notice", "k"), ("id.orig_h", "ip"), ("id.resp_h", "ip")),
+    "software": (("host", "ip"), ("software_type", "k"), ("name", "k"), ("version.major", "k"), ("version.minor", "k")),
+    "rdp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("cookie", "user"), ("result", "k"), ("security_protocol", "k")),
+    "reporter": (("level", "k"), ("message", ""), ("location", "")),
+}
+ZEEK_ORDER = ("notice", "weird", "conn", "dns", "http", "ssl", "x509", "ssh", "ftp", "smtp", "ntlm", "kerberos", "dhcp",
+              "smb_mapping", "smb_files", "rdp", "files", "software", "reporter")
+ZEEK_STATES = ("conn_state: SF=normal, S0=no reply, REJ=rejected, RSTO/RSTR=reset, S1-S3=half-open/closing, "
+               "OTH=midstream; history letters: S=SYN, H=SYN-ACK, A=ACK, D=data, F=FIN, R=RST (capital=originator)")
+
+
+def _zeek_kind(key, val):
+    k = key.lower()
+    if k.endswith("_h") or k in ("src", "dst") or k.endswith(".ip") or k.endswith("_addr"):
+        return "ip"
+    if "pass" in k:
+        return "secret"
+    if "user" in k and "agent" not in k:
+        return "user"
+    if k in ("host", "hostname", "host_name", "domain", "query", "server_name", "domainname") or k.endswith(".dns"):
+        return "host"
+    if "mac" in k:
+        return "mac"
+    if "filename" in k or k in ("arg", "path"):
+        return "code"
+    if isinstance(val, (bool, int, float)):
+        return "k"
+    return ""
+
+
+def _zput(r, kind, val):
+    if isinstance(val, (list, tuple)):
+        for i, x in enumerate(val[:20]):
+            if i:
+                r.t(",")
+            _zput(r, kind, x)
+        return
+    if isinstance(val, bool):
+        r.keep("true" if val else "false")
+        return
+    if isinstance(val, float):
+        val = f"{val:.3f}".rstrip("0").rstrip(".")
+    s = str(val)
+    if kind == "k":
+        r.keep(s)
+    elif kind == "addr":
+        _addr(r, s)
+    elif kind in ("ip", "host", "user", "secret", "mac", "code"):
+        r.v(kind, s)
+    else:
+        r.t(_short(s, 200))
+
+
+def _zrow(r, name, d, t0, cfg):
+    ts = d.get("ts")
+    r.t(f"@{ts - t0:.3f}s " if isinstance(ts, (int, float)) and t0 is not None else "")
+    spec = ZEEK_SPECS.get(name)
+    if spec is None:
+        spec = tuple((k, _zeek_kind(k, v)) for k, v in d.items() if k not in ("ts", "uid", "fuid", "uids"))[:16]
+    first = True
+    for key, kind in spec:
+        val = d.get(key)
+        if val in (None, "", [], "-", "(empty)"):
+            continue
+        if kind == "ua":
+            if not cfg.get("show_ua"):
+                continue
+            kind = ""
+        if not first:
+            r.t(" ")
+        first = False
+        r.t({"id.orig_h": "src", "id.resp_h": "dst", "id.orig_p": "sport", "id.resp_p": "dport"}.get(key, key) + "=")
+        _zput(r, kind, val)
+    r.nl()
+
+
+def zeek_sections(zk, cfg):
+    """Sezioni del report con quanto trovato da Zeek (log JSON)."""
+    if not zk or not zk.get("logs"):
+        return []
+    logs, t0 = zk["logs"], zk.get("t0")
+    out = []
+    r = Rep(cfg)
+    counts = " · ".join(f"{k} {v['n']:,}" for k, v in sorted(logs.items(), key=lambda kv: -kv[1]["n"])[:14])
+    r.t(f"\n== ZEEK ({zk.get('kind', 'Zeek')}; log: {counts}) ==\n")
+    r.t("Zeek reads the capture with its own protocol analyzers: connection summaries, DNS, HTTP, TLS, files, "
+        "plus its own notices and 'weird' events. Times = seconds since the first Zeek record.\n")
+    out.append(r)
+    names = [n for n in ZEEK_ORDER if n in logs] + sorted(n for n in logs if n not in ZEEK_ORDER)
+    for name in names:
+        ent = logs[name]
+        r = Rep(cfg)
+        shown, n = len(ent["rows"]), ent["n"]
+        if name == "conn":
+            r.t(f"\n-- {name}.log ({n:,} connections; {ent.get('first', shown)} first + heaviest + not-normally-closed, "
+                f"{shown} shown) --\n")
+            r.t("services: " + ", ".join(f"{k} {v:,}" for k, v in ent["services"].most_common(15)) + "\n")
+            r.t("states: " + ", ".join(f"{k} {v:,}" for k, v in ent["states"].most_common(15)) + "\n")
+            r.keep(ZEEK_STATES).nl()
+        else:
+            r.t(f"\n-- {name}.log ({n:,} records, {shown} shown) --\n")
+        if name == "dns" and ent.get("rcodes"):
+            r.t("rcodes: " + ", ".join(f"{k} {v:,}" for k, v in ent["rcodes"].most_common(8)) + "\n")
+            if ent.get("top_queries"):
+                r.t("most queried: ")
+                for i, (q, c) in enumerate(ent["top_queries"]):
+                    r.t(", " if i else "")
+                    r.v("host", q).t(f" x{c:,}")
+                r.nl()
+        for d in ent["rows"]:
+            _zrow(r, name, d, t0, cfg)
+        out.append(r)
+    if zk.get("err"):
+        r = Rep(cfg)
+        r.t("\n-- zeek messages --\n" + _short(zk["err"], 300) + "\n")
+        out.append(r)
+    return out
+
+
+
+def render_report(an, cfg, path, ts=None, zk=None):
     """Elenco di Rep (una per sezione). ts: risultati di tshark (opzionale)."""
     cap = an.cap
     secs = []
@@ -3463,6 +4166,66 @@ def render_report(an, cfg, path, ts=None):
             if f.retr:
                 r.t(f" retransmissions={f.retr}")
             r.nl()
+        secs.append(r)
+
+    # ---- tutti i flussi, riassunti per servizio e per iniziatore (quando l'elenco uno a uno e' parziale)
+    if an.flow_list and len(an.flow_list) > cap["flows"]:
+        def _state(f):
+            return ("reset" if f.rst else "closed" if f.syn and f.synack and f.fin else
+                    "established" if f.syn and f.synack else "syn-no-reply" if f.syn else "midstream")
+        groups, inits = {}, {}
+        for f in an.flow_list:
+            g = groups.get((f.proto, f.b, f.pb))
+            if g is None:
+                g = groups[(f.proto, f.b, f.pb)] = [0, 0, 0, set(), Counter()]
+            g[0] += 1
+            g[1] += f.pk[0] + f.pk[1]
+            g[2] += f.by[0] + f.by[1]
+            g[3].add(f.a)
+            g[4][_state(f) if f.proto == "TCP" else "-"] += 1
+            i = inits.get(f.a)
+            if i is None:
+                i = inits[f.a] = [0, set(), set()]
+            i[0] += 1
+            i[1].add(f.b)
+            i[2].add((f.proto, f.pb))
+        lim = max(50, cap["flows"] // 4)
+        big = sorted(((k, g) for k, g in groups.items() if g[0] >= 3), key=lambda kv: (-kv[1][0], -kv[1][2]))
+        top = big[:lim]
+        rest = [g for k, g in groups.items() if g[0] < 3]
+        rest_n = sum(g[0] for g in rest) + sum(g[0] for _k, g in big[lim:])
+        _cov(cfg, "flowgroups", len(an.flow_list), len(an.flow_list))
+        r = Rep(cfg)
+        r.t(f"\n== FLOW SUMMARY BY SERVICE (covers ALL {len(an.flow_list):,} flows; {len(groups):,} responder/port "
+            f"groups) ==\n")
+        r.t("proto responder:port(name) | flows from N distinct initiators | pkts bytes | TCP states "
+            "(groups with 3+ flows)\n")
+        for (proto, ip, port), g in top:
+            r.t(f"{proto} ").ep(ip, port or None)
+            nm = PORT_NAMES.get(port)
+            r.t((f"({nm})" if nm else "") + f" | {g[0]:,} flows from {len(g[3]):,} | {g[1]:,} pkts {_hb(g[2])} | ")
+            r.t(", ".join(f"{k} {v:,}" for k, v in g[4].most_common(5)))
+            r.nl()
+        if rest_n:
+            r.t(f"(all other groups: {rest_n:,} flows, each responder/port seen in fewer than 3 flows"
+                f"{' or beyond the listed top' if len(big) > lim else ''})\n")
+        ports = {}
+        for (proto, ip, port), g in groups.items():
+            e = ports.setdefault((proto, port), [0, 0, set(), Counter()])
+            e[0] += g[0]
+            e[1] += 1
+            if len(e[2]) < 100000:
+                e[2].add(ip)
+            e[3].update(g[4])
+        r.t("\n-- by service port (flows, distinct responders; many responders on one port = sweep) --\n")
+        for (proto, port), e in sorted(ports.items(), key=lambda kv: -kv[1][0])[:40]:
+            nm = PORT_NAMES.get(port)
+            r.t(f"{proto}/{port}{'(' + nm + ')' if nm else ''} | {e[0]:,} flows | {len(e[2]):,} responders | " +
+                ", ".join(f"{k} {v:,}" for k, v in e[3].most_common(4)) + "\n")
+        top_i = sorted(inits.items(), key=lambda kv: -kv[1][0])[:max(20, cap["talkers"])]
+        r.t(f"\n-- busiest initiators (flows, distinct responders, distinct services; scanners show many of both) --\n")
+        for ip, (n, bs, ps) in top_i:
+            r.v("ip", ip).t(f" | {n:,} flows | {len(bs):,} responders | {len(ps):,} services\n")
         secs.append(r)
 
     # ---- inventario degli host (solo livelli dettagliati)
@@ -3582,6 +4345,17 @@ def render_report(an, cfg, path, ts=None):
                             r.v("secret", val)
                         else:
                             r.t(val)
+                elif kl == "user-agent":
+                    r.keep(_short(v, 200))
+                elif kl in ("www-authenticate", "proxy-authenticate"):
+                    sch, _, rest = v.partition(" ")
+                    r.keep(sch + " ")
+                    for j, part in enumerate(re.split(r'(\brealm\s*=\s*"[^"]*")', rest)):
+                        m = re.match(r'(\brealm\s*=\s*")([^"]*)(")', part)
+                        if m:
+                            r.keep(m.group(1)).v("host", m.group(2)).keep(m.group(3))
+                        else:
+                            r.keep(part)
                 elif _SECRET_HDR.search(k):
                     r.v("secret", v)
                 elif kl in _PROTECT_HDR:
@@ -3619,6 +4393,12 @@ def render_report(an, cfg, path, ts=None):
                 r.t(" alpn=" + ",".join(t["alpn"]))
             if t.get("ciphers"):
                 r.t(f" ciphers_offered={t['ciphers']}")
+                if t.get("cipher_list") and cfg["detail"] != "compact":
+                    nm = [TLS_CIPHERS.get(c, f"0x{c:04x}") for c in t["cipher_list"]]
+                    lim = 64 if cfg["detail"] == "max" else 8 if cfg["detail"] == "normal" else 24
+                    r.t(" [").keep(", ".join(nm[:lim]) + (f", +{len(nm) - lim} more" if len(nm) > lim else "")).t("]")
+            if t.get("ja3") and cfg["detail"] in ("full", "max"):
+                r.t(" ja3=").keep(t["ja3"])
             if t.get("cipher"):
                 r.t(" cipher=").keep(t["cipher"])
             if t.get("cn"):
@@ -3683,6 +4463,7 @@ def render_report(an, cfg, path, ts=None):
     if an.other:
         ev = an.other[:cap["other"]]
         r.t(f"\n== OTHER APPLICATION DATA ({len(ev)} of {an.n_other}) ==\n")
+        prompt_state = {}
         for rel, fid, d, kind, data in ev:
             r.t(f"X {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {kind}: ")
             if kind == "SNMP":
@@ -3690,18 +4471,14 @@ def render_report(an, cfg, path, ts=None):
             elif kind == "NBNS":
                 r.t("name=").v("user", data[0]).t(f" <{data[1]:02x}>")
             else:
-                lines = [ln for ln in data.replace("\r", "").split("\n") if ln.strip()][:4]
+                lines = [ln for ln in data.replace("\r", "").split("\n") if ln.strip()][:12 if kind in ("SIP", "SSDP") else 4]
                 for i, ln in enumerate(lines):
                     ln = ln[:200]
                     r.t(" ⏎ " if i else "")
-                    for rx, _g in _TEXT_SECRETS:
-                        m = rx.match(ln)
-                        if m:
-                            cat = _g[1]
-                            r.t(ln[:m.start(2)]).v(cat, m.group(2)).t(ln[m.end(2):])
-                            break
+                    if kind == "text" and re.search(r"[\x00-\x08\x0e-\x1f\x7f-\xff]", ln):
+                        emit_unknown_text(r, ln)                  # testo misto a byte binari: tratta ogni pezzo
                     else:
-                        emit_text(r, ln)
+                        emit_proto_line(r, kind, ln, prompt_state, fid)
             r.nl()
         _cap_note(r, len(ev), an.n_other, "events", "other")
     if len(r.parts) > n0:
@@ -3718,7 +4495,7 @@ def render_report(an, cfg, path, ts=None):
                 r.t(" (likely encrypted/compressed)")
             if cfg.get("unknown") == "ascii" and runs:
                 r.t(" text=\"")
-                emit_text(r, _short(" | ".join(runs), 160))
+                emit_unknown_text(r, _short(" | ".join(runs), 160))
                 r.t("\"")
             if cfg.get("hex"):
                 r.t(" hex=" + hx)
@@ -3736,6 +4513,9 @@ def render_report(an, cfg, path, ts=None):
             if k == "possible port scan" and ex:
                 for a, b, np in ex[:5]:
                     r.t(" ").v("ip", a).t(" -> ").v("ip", b).t(f" ({np} ports)")
+            elif k == "possible host sweep" and ex:
+                for a, port, nh in ex[:5]:
+                    r.t(" ").v("ip", a).t(f" -> {nh} hosts on port {port}")
             elif ex and k.startswith("DNS"):
                 r.t(" e.g. ").v("host", ex)
             elif ex and k.startswith("ARP"):
@@ -3755,7 +4535,16 @@ def render_report(an, cfg, path, ts=None):
         r.t(f"\n== PACKETS (tshark: first packets, first 3 of each protocol, anomalies; {len(lines)} of "
             f"{ts.get('seen', len(lines))}) ==\n")
         for no, t, proto, s, d, ln, info, names in lines:
-            r.t(f"P{no} @{t}s {proto} {s} > {d} len={ln} | ")
+            r.t(f"P{no} @{t}s {proto} ")
+            _addr(r, s)
+            r.t(" > ")
+            _addr(r, d)
+            r.t(f" len={ln} | ")
+            mm = re.match(r"^((?:Server|Client): (?:Protocol|Encrypted packet|Key Exchange Init|New Keys|Diffie-Hellman[\w ]*?|"
+                          r"Elliptic Curve[\w ]*?))(?= \(|$)", info)
+            if mm:
+                r.keep(mm.group(1))
+                info = info[mm.end():]
             r.marks(_short(info, 300), names)
             r.nl()
         secs.append(r)
@@ -3770,9 +4559,9 @@ def render_report(an, cfg, path, ts=None):
             elif pk.get("smac") or pk.get("dmac"):
                 r.v("mac", pk.get("smac", "?")).t(" > ").v("mac", pk.get("dmac", "?"))
             if pk.get("flags") is not None:
-                r.t(f" [{tcp_flags_text(pk['flags'])}] seq={pk.get('seq')}")
+                r.t(f" [{tcp_flags_text(pk['flags'])}] ").keep(f"seq={pk.get('seq')}")
                 if cfg["detail"] in ("full", "max"):
-                    r.t(f" ack={pk.get('ack')} win={pk.get('win')}")
+                    r.t(" ").keep(f"ack={pk.get('ack')} win={pk.get('win')}")
             if cfg["detail"] in ("full", "max") and pk.get("ttl") is not None:
                 r.t(f" ttl={pk['ttl']}")
             if cfg["detail"] == "max" and pk.get("payload"):
@@ -3789,6 +4578,7 @@ def render_report(an, cfg, path, ts=None):
                 r = Rep(cfg)
                 r.t(f"\n== {title} ==\n" + "\n".join(txt.splitlines()[:cap["tshark"]]) + "\n")
                 secs.append(r)
+    secs.extend(zeek_sections(zk, cfg))
     # ---- copertura (inserita dopo il riepilogo): dice all'AI (e a te) quanto della cattura e' nel report
     cov = list(cfg["_cov"])
     r = Rep(cfg)
@@ -3832,11 +4622,11 @@ def _tshark_cmd(exe, path, *args):
     return [exe, "-r", path, "-n"] + list(args)
 
 
-def _popen(cmd):
+def _popen(cmd, errfile=None):
     kw = {}
     if sys.platform.startswith("win"):
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile or subprocess.PIPE, **kw)
 
 
 def _tshark_text(exe, path, args, cancel, timeout=600):
@@ -3856,18 +4646,69 @@ def _tshark_text(exe, path, args, cancel, timeout=600):
                 return "", "timeout"
 
 
+# campi tshark il cui valore va nascosto OVUNQUE compaia nella riga Info: (campo, categoria)
+TSHARK_SENS = (("dns.qry.name", "host"), ("http.host", "host"), ("tls.handshake.extensions_server_name", "host"),
+               ("nbns.name", "host"), ("dhcp.option.hostname", "host"), ("kerberos.realm", "host"),
+               ("ntlmssp.auth.domain", "host"), ("ntlmssp.auth.hostname", "host"), ("mqtt.clientid", "host"),
+               ("smb2.tree", "host"), ("kerberos.CNameString", "user"), ("ntlmssp.auth.username", "user"),
+               ("mysql.user", "user"), ("mqtt.username", "user"), ("sip.from.user", "user"), ("sip.to.user", "user"),
+               ("ldap.name", "user"), ("pgsql.parameter_value", "user"), ("smb2.filename", "code"),
+               ("mqtt.topic", "code"), ("mqtt.passwd", "secret"), ("mysql.passwd", "secret"), ("ldap.simple", "secret"),
+               ("http.authorization", "secret"), ("http.cookie", "secret"), ("snmp.community", "secret"),
+               ("ftp.request.arg", "code"), ("pop.request.parameter", "secret"), ("smtp.req.parameter", "code"))
+_INFO_SECRET = re.compile(r"(?i)(?:^|\b(?:Request|Command|C):\s*)(?:AUTH|PASS)\s+"
+                          r"(?!(?:LOGIN|PLAIN|CRAM-MD5|NTLM|GSSAPI|XOAUTH2|EXTERNAL|DIGEST-MD5|TLS|SSL|ok|required)\b)(\S+)")
+
+
+_TSHARK_FIELDS_CACHE = {}
+
+
+def tshark_valid_fields(exe):
+    """Insieme dei campi noti alla tshark installata (versioni diverse hanno campi diversi); None se non ricavabile."""
+    if exe not in _TSHARK_FIELDS_CACHE:
+        known = None
+        try:
+            p = _popen([exe, "-G", "fields"])
+            names = {ln.split("\t")[2] for ln in p.stdout.read().decode("utf-8", "replace").splitlines()
+                     if ln.startswith("F\t") and ln.count("\t") >= 4}
+            p.wait(timeout=30)
+            known = names if len(names) > 500 else None
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            known = None
+        _TSHARK_FIELDS_CACHE[exe] = known
+    return _TSHARK_FIELDS_CACHE[exe]
+
+
+SIDE_PASS_PACKETS = 300000                      # pacchetti sui quali girano le passate accessorie di tshark
+SIDE_PASS_TIMEOUT = 240                         # secondi massimi per ciascuna
+
+
 def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
     """Righe dei pacchetti scelte con le colonne di Wireshark (Protocol/Info di QUALSIASI dissettore),
     gerarchia dei protocolli e informazioni 'expert'. Restituisce un dict per render_report."""
     cap = PCAP_DETAIL[cfg.get("detail", "normal")]
     res = {"lines": [], "seen": 0, "phs": "", "expert": ""}
+    known = tshark_valid_fields(exe)
+    sens = [(f, c) for f, c in TSHARK_SENS if known is None or f in known]          # solo campi che questa tshark conosce
     fields = ["frame.number", "frame.time_relative", "_ws.col.Protocol", "_ws.col.Source",
-              "_ws.col.Destination", "frame.len", "_ws.col.Info", "dns.qry.name", "http.host",
-              "tls.handshake.extensions_server_name"]
-    cmd = _tshark_cmd(exe, path, "-T", "fields", "-E", "separator=/t", "-E", "occurrence=f")
+              "_ws.col.Destination", "frame.len", "_ws.col.Info"] + [f for f, _c in sens]
+    cmd = _tshark_cmd(exe, path, "-T", "fields", "-E", "separator=/t", "-E", "occurrence=a", "-E", "aggregator=\x1f")
     for f in fields:
         cmd += ["-e", f]
-    p = _popen(cmd)
+    side = {}
+    side_n = SIDE_PASS_PACKETS
+
+    def _side(key, args):                       # passate accessorie in parallelo: tshark e' un altro processo
+        try:
+            side[key] = _tshark_text(exe, path, ["-c", str(side_n)] + args, cancel, timeout=SIDE_PASS_TIMEOUT)[0]
+        except (OSError, Cancelled):
+            side[key] = ""
+    workers = [threading.Thread(target=_side, args=(k, a), daemon=True)
+               for k, a in (("phs", ["-q", "-z", "io,phs"]), ("expert", ["-q", "-z", "expert"]))]
+    for w in workers:
+        w.start()
+    errf = tempfile.TemporaryFile()             # stderr su file: una pipe non letta blocca tshark dopo ~64 KB di avvisi
+    p = _popen(cmd, errf)
     first, per_proto, anom_n, sel = cap["tshark"], Counter(), 0, []
     seen = 0
     try:
@@ -3878,10 +4719,15 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
             parts = raw.decode("utf-8", "replace").rstrip("\r\n").split("\t")
             if len(parts) < 7:
                 continue
-            parts += [""] * (10 - len(parts))
+            parts += [""] * (7 + len(sens) - len(parts))
             seen += 1
             no, t, proto, s, d, ln, info = parts[:7]
-            names = [x for x in parts[7:10] if x]
+            names = {}
+            for (_f, cat), val in zip(sens, parts[7:]):
+                for v in val.split("\x1f"):
+                    v = v.strip()
+                    if len(v) >= 3:
+                        names.setdefault(cat, []).append(v)
             per_proto[proto] += 1
             low = info.lower()
             is_anom = any(k in low for k in ("retransmission", "[rst", "malformed", "unreachable", "error",
@@ -3894,7 +4740,8 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
             if progress and (seen & 0x3FF) == 0 and total:
                 progress(min(0.9, seen / total))
         p.wait(timeout=30)
-        err = p.stderr.read().decode("utf-8", "replace").strip()
+        errf.seek(0)
+        err = errf.read(4000).decode("utf-8", "replace").strip()
     except Cancelled:
         raise
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -3902,12 +4749,314 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
     res["lines"], res["seen"] = sel, seen
     if not sel and notes is not None:
         notes.append("tshark non ha restituito pacchetti" + (f": {err.splitlines()[0][:160]}" if err else "."))
+    t_wait = time.time()
+    while any(w.is_alive() for w in workers):    # attesa visibile: la barra avanza lentamente invece di sembrare ferma
+        for w in workers:
+            w.join(0.4)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if progress:
+            progress(0.9 + 0.1 * (1 - 1 / (1 + (time.time() - t_wait) / 60.0)))
+    if total and total > side_n and notes is not None:
+        notes.append(f"Gerarchia dei protocolli e segnalazioni expert calcolate sui primi {side_n:,} pacchetti "
+                     f"(file di {total:,}), per contenere i tempi.")
+    res["phs"], res["expert"] = side.get("phs", ""), side.get("expert", "")
+    return res
+# @module: pcap_zeek | PCAP: integrazione opzionale con Zeek (installazione nativa, WSL o container Docker)
+# ---- Zeek (opzionale) ---------------------------------------------------------------------------------------------
+ZEEK_IMAGE = "zeek/zeek:latest"
+ZEEK_TIMEOUT = 3 * 3600                       # secondi massimi per una cattura
+ZeekRunner = namedtuple("ZeekRunner", "kind exe label")        # kind: native | wsl | docker
+ZEEK_KINDS = (("native", "Installazione locale"), ("wsl", "WSL (Windows Subsystem for Linux)"),
+              ("docker", "Container Docker"))
+_ZEEK_NATIVE_PATHS = ("/opt/zeek/bin/zeek", "/usr/local/zeek/bin/zeek", "/usr/bin/zeek", "/usr/local/bin/zeek",
+                      "/opt/homebrew/bin/zeek", "/opt/bro/bin/bro")
+_ZEEK_PROBE = {"t": 0.0, "res": None}
+
+
+def _quick(cmd, timeout=20):
+    """Esegue un comando breve: (codice, output testo) oppure (None, '') se non parte o scade."""
+    kw = {}
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        res["phs"], _ = _tshark_text(exe, path, ["-q", "-z", "io,phs"], cancel)
-        res["expert"], _ = _tshark_text(exe, path, ["-q", "-z", "expert"], cancel)
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, **kw)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    raw = p.stdout or b""
+    txt = raw.decode("utf-16-le", "replace") if b"\x00" in raw[:200] else raw.decode("utf-8", "replace")
+    return p.returncode, txt.replace("\x00", "").strip()
+
+
+def zeek_probe(refresh=False):
+    """Controlla i tre modi di avere Zeek. Restituisce {kind: dict(ok, msg, runner, can_pull)} (cache di 60 s)."""
+    if not refresh and _ZEEK_PROBE["res"] is not None and time.time() - _ZEEK_PROBE["t"] < 60:
+        return _ZEEK_PROBE["res"]
+    res = {}
+    # 1) locale (Linux/macOS, o Windows se installato)
+    exe = shutil.which("zeek") or shutil.which("bro") or next((p for p in _ZEEK_NATIVE_PATHS if os.path.isfile(p)), None)
+    if exe:
+        rc, out = _quick([exe, "--version"], 15)
+        ok = rc == 0
+        res["native"] = dict(ok=ok, runner=ZeekRunner("native", exe, "Zeek locale") if ok else None, can_pull=False,
+                             msg=(f"Trovato: {exe} ({out.splitlines()[0][:60]})" if ok and out else
+                                  f"Trovato {exe} ma non parte." if not ok else f"Trovato: {exe}"))
+    else:
+        res["native"] = dict(ok=False, runner=None, can_pull=False, msg="Non installato in locale.")
+    # 2) WSL (solo Windows)
+    if sys.platform.startswith("win"):
+        wsl = shutil.which("wsl")
+        if not wsl:
+            res["wsl"] = dict(ok=False, runner=None, can_pull=False, msg="WSL non presente.")
+        else:
+            rc, out = _quick([wsl, "-e", "sh", "-c", "command -v zeek || ls /opt/zeek/bin/zeek /usr/local/zeek/bin/zeek "
+                                                     "2>/dev/null | head -1"], 40)
+            path = out.splitlines()[0].strip() if out else ""
+            if rc == 0 and path.startswith("/"):
+                res["wsl"] = dict(ok=True, can_pull=False, runner=ZeekRunner("wsl", path, "Zeek in WSL"),
+                                  msg=f"Trovato in WSL: {path}")
+            elif rc is None or (rc != 0 and not path):
+                res["wsl"] = dict(ok=False, runner=None, can_pull=False,
+                                  msg="WSL presente ma nessuna distribuzione avviabile." if rc is None or "distribut" in
+                                  out.lower() else "WSL presente, ma Zeek non e' installato nella distribuzione predefinita.")
+            else:
+                res["wsl"] = dict(ok=False, runner=None, can_pull=False,
+                                  msg="WSL presente, ma Zeek non e' installato nella distribuzione predefinita.")
+    else:
+        res["wsl"] = dict(ok=False, runner=None, can_pull=False, msg="Solo su Windows.")
+    # 3) Docker
+    dk = shutil.which("docker")
+    if not dk:
+        res["docker"] = dict(ok=False, runner=None, can_pull=False, msg="Docker non installato.")
+    else:
+        rc, out = _quick([dk, "info", "--format", "{{.ServerVersion}}"], 25)
+        if rc != 0:
+            res["docker"] = dict(ok=False, runner=None, can_pull=False,
+                                 msg="Docker installato ma non in esecuzione: avvialo e riprova.")
+        else:
+            rc2, _o = _quick([dk, "image", "inspect", ZEEK_IMAGE], 25)
+            if rc2 == 0:
+                res["docker"] = dict(ok=True, can_pull=False, runner=ZeekRunner("docker", dk, "Zeek in Docker"),
+                                     msg=f"Immagine {ZEEK_IMAGE} pronta.")
+            else:
+                res["docker"] = dict(ok=False, can_pull=True, runner=ZeekRunner("docker", dk, "Zeek in Docker"),
+                                     msg=f"Docker attivo, immagine {ZEEK_IMAGE} da scaricare (circa 1 GB, una volta sola).")
+    _ZEEK_PROBE["t"], _ZEEK_PROBE["res"] = time.time(), res
+    return res
+
+
+def find_zeek(mode="auto", refresh=False):
+    """(ZeekRunner | None, messaggio). mode: auto (locale, poi WSL, poi Docker) | native | wsl | docker | off."""
+    if mode in ("off", "", None):
+        return None, "disattivato"
+    probe = zeek_probe(refresh)
+    order = ("native", "wsl", "docker") if mode == "auto" else (mode,)
+    why = []
+    for k in order:
+        st = probe.get(k)
+        if st and st["ok"]:
+            return st["runner"], st["msg"]
+        if st:
+            why.append(f"{dict(ZEEK_KINDS)[k]}: {st['msg']}")
+    return None, " | ".join(why) if why else "nessun metodo disponibile"
+
+
+def zeek_status_text(mode="auto", refresh=False):
+    """Righe di stato per la GUI."""
+    probe = zeek_probe(refresh)
+    lines = []
+    for k, lab in ZEEK_KINDS:
+        st = probe.get(k, {})
+        lines.append(f"{'●' if st.get('ok') else '○'} {lab}: {st.get('msg', '-')}")
+    runner, _why = find_zeek("auto" if mode in ("off", "auto") else mode)
+    lines.append("→ Verra' usato: " + (f"{runner.label}" if runner else "nessuno (Zeek non disponibile)"))
+    return "\n".join(lines)
+
+
+def _kill_proc(p):
+    try:
+        p.kill()
     except OSError:
         pass
-    return res
+
+
+def zeek_pull_image(cancel=None, progress=None):
+    """Scarica l'immagine Docker di Zeek. Restituisce (ok, messaggio)."""
+    dk = shutil.which("docker")
+    if not dk:
+        return False, "Docker non installato."
+    errf = tempfile.TemporaryFile()
+    kw = {}
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    p = subprocess.Popen([dk, "pull", ZEEK_IMAGE], stdout=errf, stderr=subprocess.STDOUT, **kw)
+    t0 = time.time()
+    while p.poll() is None:
+        if cancel is not None and cancel.is_set():
+            _kill_proc(p)
+            raise Cancelled()
+        if time.time() - t0 > 3600:
+            _kill_proc(p)
+            return False, "Tempo scaduto durante il download."
+        if progress:
+            progress(min(0.95, 1 - 1 / (1 + (time.time() - t0) / 90.0)))
+        time.sleep(0.4)
+    errf.seek(0)
+    tail = errf.read().decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+    zeek_probe(True)
+    return p.returncode == 0, ("Immagine scaricata." if p.returncode == 0 else f"Download non riuscito: {tail[0][:200]}")
+
+
+def _win_to_wsl(path):
+    """C:\\dir\\file -> /mnt/c/dir/file (None se non e' un percorso con lettera di unita')."""
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path) or re.match(r"^([A-Za-z]):[\\/](.*)$", os.path.abspath(path))
+    if not m:
+        return None
+    return "/mnt/" + m.group(1).lower() + "/" + m.group(2).replace("\\", "/")
+
+
+ZEEK_SKIP_LOGS = {"packet_filter", "loaded_scripts", "stats", "telemetry", "broker", "cluster", "prof", "communication",
+                  "conn-summary", "analyzer", "capture_loss"}
+ZEEK_ROWS = {"compact": 20, "normal": 60, "full": 300, "max": 2000}
+ZEEK_MAX_KEYS = 300000                       # limite di chiavi distinte nelle statistiche (memoria su catture enormi)
+
+
+def _zeek_command(runner, path, tmp, name):
+    q = shlex.quote
+    if runner.kind == "native":
+        return [runner.exe, "-C", "-r", os.path.abspath(path), "LogAscii::use_json=T"], tmp, None
+    if runner.kind == "wsl":
+        pw, tw = _win_to_wsl(path), _win_to_wsl(tmp)
+        if not pw or not tw:
+            return None, tmp, "percorso non raggiungibile da WSL (usa un file su un'unita' locale, es. C:\\)"
+        shcmd = f"cd {q(tw)} && {q(runner.exe)} -C -r {q(pw)} LogAscii::use_json=T"
+        return [shutil.which("wsl") or "wsl", "-e", "sh", "-c", shcmd], tmp, None
+    cmd = [runner.exe, "run", "--rm", "--name", name, "-v", f"{os.path.dirname(os.path.abspath(path))}:/data:ro",
+           "-v", f"{tmp}:/out", "-w", "/out"]
+    if hasattr(os, "getuid"):
+        cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    cmd += [ZEEK_IMAGE, "zeek", "-C", "-r", "/data/" + os.path.basename(path), "LogAscii::use_json=T"]
+    return cmd, tmp, None
+
+
+def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
+    """Esegue Zeek sul pcap e legge i log JSON. Restituisce dict per render_report (o None se fallisce)."""
+    cap = ZEEK_ROWS[cfg.get("detail", "normal")]
+    tmp = tempfile.mkdtemp(prefix="pa_zeek_")
+    name = f"pa_zeek_{os.getpid()}_{int(time.time())}"
+    try:
+        cmd, cwd, bad = _zeek_command(runner, path, tmp, name)
+        if bad:
+            if notes is not None:
+                notes.append(f"Zeek non eseguito: {bad}.")
+            return None
+        errf = tempfile.TemporaryFile()
+        kw = {}
+        if sys.platform.startswith("win"):
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=errf, **kw)
+        except OSError as e:
+            if notes is not None:
+                notes.append(f"Zeek non eseguito: {e}")
+            return None
+        t0 = time.time()
+        while p.poll() is None:
+            stop = cancel is not None and cancel.is_set()
+            if stop or time.time() - t0 > ZEEK_TIMEOUT:
+                _kill_proc(p)
+                if runner.kind == "docker":
+                    _quick([runner.exe, "kill", name], 15)
+                if stop:
+                    raise Cancelled()
+                if notes is not None:
+                    notes.append("Zeek: tempo massimo superato, risultati parziali.")
+                break
+            if progress:
+                progress(min(0.9, 1 - 1 / (1 + (time.time() - t0) / 120.0)))
+            time.sleep(0.3)
+        errf.seek(0)
+        err = errf.read(3000).decode("utf-8", "replace").strip()
+        logs = sorted(f for f in os.listdir(tmp) if f.endswith(".log"))
+        if not logs:
+            if notes is not None:
+                notes.append("Zeek non ha prodotto log" + (f": {err.splitlines()[-1][:160]}" if err else "."))
+            return None
+        zk = _zeek_read_logs(tmp, logs, cap, cancel)
+        zk["kind"], zk["err"] = runner.label, err[:300]
+        if progress:
+            progress(1.0)
+        return zk
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _zeek_num(x):
+    return x if isinstance(x, (int, float)) else 0
+
+
+def _zeek_read_logs(tmp, logs, cap, cancel):
+    """Per ogni log: numero di righe, prime righe e, per conn.log, aggregati (servizi, stati, maggiori per byte)."""
+    out = {"logs": {}, "t0": None}
+    for fn in logs:
+        name = fn[:-4]
+        if name in ZEEK_SKIP_LOGS:
+            continue
+        n, rows, extra = 0, [], []
+        top = []                                     # heap (byte, n, riga): le piu' pesanti
+        svc, state, rc = Counter(), Counter(), Counter()
+        qn = Counter()
+        try:
+            fh = open(os.path.join(tmp, fn), "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for ln in fh:
+                if (n & 0x3FFF) == 0 and cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                try:
+                    d = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                n += 1
+                ts = d.get("ts")
+                if isinstance(ts, (int, float)) and (out["t0"] is None or ts < out["t0"]):
+                    out["t0"] = ts
+                if name == "conn":
+                    svc[d.get("service") or "-"] += 1
+                    cs = d.get("conn_state") or "-"
+                    state[cs] += 1
+                    b = _zeek_num(d.get("orig_bytes")) + _zeek_num(d.get("resp_bytes"))
+                    if len(rows) < cap // 2:
+                        rows.append(d)
+                    elif len(top) < cap // 2:
+                        heapq.heappush(top, (b, n, d))
+                    elif b > top[0][0]:
+                        heapq.heapreplace(top, (b, n, d))
+                    if cs not in ("SF", "S1", "S2", "S3", "OTH") and len(extra) < cap // 2:
+                        extra.append(d)
+                else:
+                    if len(rows) < cap:
+                        rows.append(d)
+                    if name == "dns":
+                        rc[d.get("rcode_name") or "-"] += 1
+                        if len(qn) < ZEEK_MAX_KEYS or d.get("query") in qn:
+                            qn[d.get("query") or "-"] += 1
+        entry = {"n": n, "rows": rows}
+        if name == "conn":
+            seen = {id(x) for x in rows}
+            more = [x for _b, _n, x in sorted(top, key=lambda t: -t[0]) if id(x) not in seen]
+            seen.update(id(x) for x in more)
+            more += [x for x in extra if id(x) not in seen]
+            entry.update(rows=rows + more, first=len(rows), services=svc, states=state)
+        if name == "dns":
+            entry.update(rcodes=rc, top_queries=qn.most_common(10))
+        out["logs"][name] = entry
+    return out
+
+
 # @module: pcap_run | PCAP: orchestrazione (lettura, cache, rendering + anonimizzazione del report)
 
 
@@ -3955,7 +5104,7 @@ def pcap_engine_opts(cfg, profile_opts):
     return o
 
 
-PcapLoaded = namedtuple("PcapLoaded", "an ts notes key")
+PcapLoaded = namedtuple("PcapLoaded", "an ts notes key zk", defaults=(None,))
 
 
 def pcap_key(path, cfg, tshark):
@@ -3967,7 +5116,16 @@ def pcap_key(path, cfg, tshark):
     except OSError:
         sig = None
     use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
-    return (os.path.abspath(path), sig, cfg["detail"], use_ts)
+    return (os.path.abspath(path), sig, cfg["detail"], use_ts, cfg.get("zeek", "off"))
+
+
+class _EitherSet:
+    """Evento 'annulla' che scatta se lo e' uno dei due."""
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def is_set(self):
+        return bool(self.a is not None and self.a.is_set()) or self.b.is_set()
 
 
 def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
@@ -3978,11 +5136,128 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None):
     use_ts = tshark if cfg["engine"] in ("auto", "tshark") else None
     if cfg["engine"] == "tshark" and not tshark:
         notes.append("tshark non trovato: uso il lettore interno.")
-    an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * (0.55 if use_ts else 0.85)))
-    ts = None
-    if use_ts:
-        ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog(0.55 + f * 0.35), notes)
-    return PcapLoaded(an, ts, notes, pcap_key(path, cfg, tshark))
+    zr = None
+    if cfg.get("zeek", "off") != "off":
+        zr, why = find_zeek(cfg["zeek"])
+        if zr is None:
+            notes.append(f"Zeek non disponibile ({why}): report senza la parte Zeek.")
+    # Zeek e' un processo a parte: parte subito e lavora mentre il lettore interno e tshark fanno il loro
+    zbox, zstop = {}, threading.Event()
+    zth = None
+    if zr is not None:
+        def _run_zeek():
+            try:
+                zn = []
+                zbox["zk"] = run_zeek(zr, path, cfg, _EitherSet(cancel, zstop), None, zn)
+                zbox["notes"] = zn
+            except BaseException as e:               # Cancelled o errore: lo rilancia il thread principale
+                zbox["err"] = e
+        zth = threading.Thread(target=_run_zeek, daemon=True)
+        zth.start()
+    tot = 0.9 if (use_ts or zr) else 0.85
+    a_w = 0.55 if use_ts else (0.7 if zr else 1.0)
+    try:
+        an = pcap_analyze(path, cfg, cancel, lambda f: prog(f * a_w * tot))
+        ts = None
+        if use_ts:
+            ts = run_tshark(use_ts, path, an.pkts, cfg, cancel, lambda f: prog((a_w + f * (1 - a_w) * 0.8) * tot),
+                            notes)
+    except BaseException:
+        zstop.set()                                  # un errore (o l'annullamento) ferma anche Zeek
+        raise
+    zk = None
+    if zth is not None:
+        t_wait = time.time()
+        while zth.is_alive():                        # attesa visibile: la barra avanza lentamente
+            zth.join(0.4)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            prog(tot * (0.8 + 0.2 * (1 - 1 / (1 + (time.time() - t_wait) / 60.0))))
+        if "err" in zbox:
+            raise zbox["err"]
+        zk = zbox.get("zk")
+        notes.extend(zbox.get("notes", []))
+    return PcapLoaded(an, ts, notes, pcap_key(path, cfg, tshark), zk)
+
+
+_COMMON_TOKENS = frozenset("from for with user host port server client request response login logout password "
+                           "invalid failed accepted error none null true false data text mail name type size time "
+                           "with the and not any all root admin guest".split())
+
+
+def _alias_labels(val, cat):
+    """Forme brevi di un valore appreso che compaiono da sole nel testo (es. srv-fatture da srv-fatture.acme.it)."""
+    out = set()
+    if cat == "host" and val.count(".") >= 1 and not re.fullmatch(r"[\d.]+", val):
+        lab = val.split(".")[0]
+        if len(lab) >= 5 and re.search(r"[-_\d]", lab):
+            out.add(lab)
+    if cat == "user" and "@" in val:
+        loc = val.split("@")[0]
+        if len(loc) >= 5 and re.search(r"[-_.\d]", loc):
+            out.add(loc)
+    return out
+
+
+def trie_regex(words):
+    """Alternativa di molte stringhe come albero di prefissi: la ricerca resta lineare nel testo
+    (una alternation piatta con migliaia di voci e' quadratica)."""
+    trie = {}
+    for w in words:
+        node = trie
+        for ch in w.lower():
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def build(node):
+        end = "" in node
+        alts = [re.escape(ch) + build(sub) for ch, sub in sorted(node.items()) if ch != ""]
+        if not alts:
+            return ""
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return "(?:" + body + ")?" if end else body
+
+    return build(trie)
+
+
+def learned_pass(secs, cfg):
+    """Ogni host/utente/segreto riconosciuto in una sezione va sostituito ANCHE dove compare senza contesto
+    (banner, sintesi, righe tshark, altre sezioni): coerenza + nessuna perdita di riservatezza."""
+    learned = {}
+    for rep in secs:
+        if not rep.spans:
+            continue
+        txt = rep.text()
+        for lo, hi, cat in rep.spans:
+            if cat in ("host", "user", "secret", "ip", "ipv6", "mac"):
+                v = txt[lo:hi].strip()
+                if cat in ("ip", "ipv6", "mac"):
+                    if len(v) >= 7 and not is_special_ip(v) and not is_special_mac(v):
+                        learned.setdefault(v, cat)
+                elif (len(v) >= 4 and not v.isdigit() and not is_safe_host(v) and v.lower() not in KEEP_WORDS
+                      and v.lower() not in _COMMON_TOKENS):
+                    learned.setdefault(v, cat)
+                    for a in _alias_labels(v, cat):
+                        learned.setdefault(a, cat)
+    if not learned:
+        return
+    vals = sorted((v for v in learned if len(v) <= 150), key=len, reverse=True)[:50000]
+    rx = re.compile(r"(?<![\w.@-])(?:" + trie_regex(vals) + r")(?![\w@-])", re.I)
+    lowmap = {v.lower(): c for v, c in learned.items()}
+    for rep in secs:
+        txt = rep.text()
+        if not txt:
+            continue
+        busy = sorted([(a, b) for a, b, _c in rep.spans] + list(rep.prot))
+        starts = [a for a, _b in busy]
+        for m in rx.finditer(txt):
+            a, b = m.span()
+            k = bisect.bisect_right(starts, b - 1)
+            if any(x < b and a < y for x, y in busy[max(0, k - 3):k]):
+                continue
+            if learned.get(m.group(0)) is None and lowmap.get(m.group(0).lower()) == "secret":
+                continue                                          # i segreti si confrontano con maiuscole/minuscole
+            rep.spans.append((a, b, lowmap.get(m.group(0).lower(), "host")))
 
 
 def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", cancel=None, progress=None):
@@ -3991,9 +5266,12 @@ def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", c
     cfg = sanitize_pcap(cfg)
     an, ts, notes = loaded.an, loaded.ts, list(loaded.notes)
     prog = progress or (lambda f: None)
-    secs = render_report(an, cfg, path, ts)
+    secs = render_report(an, cfg, path, ts, loaded.zk)
+    learned_pass(secs, cfg)
     opts = pcap_engine_opts(cfg, profile_opts)
     ign = (ignore + "\n" if ignore else "") + SPECIAL_IGNORE
+    ign_set = {w.strip().lower() for w in ign.splitlines() if w.strip()}
+    avoid = frozenset(m for rep in secs for m in RE_IPV4.findall(rep.text()))
     out, counts, orig, items = [], Counter(), [], []
     o_in = o_out = 0
     for i, rep in enumerate(secs):
@@ -4001,6 +5279,9 @@ def pcap_render(engine, loaded, path, cfg, profile_opts, custom="", ignore="", c
             raise Cancelled()
         txt = rep.text()
         orig.append(txt)
+        engine.faker.avoid = avoid
+        if ign_set:                                                # «non toccare mai» vale anche per i valori marcati
+            rep.spans = [sp for sp in rep.spans if txt[sp[0]:sp[1]].strip().lower() not in ign_set]
         res = engine.run(txt, opts, custom, ign, force=rep.spans, protect=rep.prot, light=len(txt) > LIGHT_TEXT)
         out.append(res.text)
         counts.update(it.cat for it in res.items)
@@ -4312,7 +5593,7 @@ def normalize_config(d):
     if active not in profiles:
         active = next(iter(profiles))
     cfg = {"version": 2, "active_profile": active, "profiles": profiles}
-    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy"):
+    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy", "session_auto", "session_encrypt"):
         if isinstance(d.get(k), bool):
             cfg[k] = d[k]
     if isinstance(d.get("geometry"), str):
@@ -5002,13 +6283,524 @@ if tk is not None:
     # @module: gui_pcap | GUI: finestra PCAP (originale/anonimizzato affiancati, profilo, regole, liste)
 
 
+    def open_folder(path):
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError:
+            pass
+
+    def session_state_interactive(app, parent, path):
+        """Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida."""
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as e:
+            messagebox.showerror("Sessione", str(e), parent=parent)
+            return None
+        pw = None
+        for attempt in range(3):
+            if session_is_encrypted(text):
+                if app.session_pw and attempt == 0:
+                    pw = app.session_pw
+                else:
+                    pw = simpledialog.askstring("Password", f"«{os.path.basename(path)}» e' protetta. Password:",
+                                                show="*", parent=parent)
+                    if pw is None:
+                        return None
+            try:
+                return session_loads(text, pw)
+            except SessionError as e:
+                if session_is_encrypted(text) and attempt < 2 and "Password" in str(e):
+                    messagebox.showerror("Sessione", str(e) + " Riprova.", parent=parent)
+                    pw = None
+                    app.session_pw = app.session_pw if attempt else None
+                    continue
+                messagebox.showerror("Sessione", str(e), parent=parent)
+                return None
+        return None
+
+    class SessionsWindow(tk.Toplevel):
+        """Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina."""
+        def __init__(self, app):
+            super().__init__(app)
+            self.app = app
+            self.title("Sessioni di mappatura")
+            self.configure(bg=THEME["bg"])
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(900, sw - 60)}x{min(560, sh - 110)}+60+60")
+            self.minsize(700, 420)
+            self.items = []
+            gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(
+                fill="x", side="bottom", padx=10, pady=4)
+            top = ttk.Frame(self, padding=(10, 8, 10, 0))
+            top.pack(fill="x")
+            self.active_lbl = ttk.Label(top, text="")
+            self.active_lbl.pack(side="left")
+            ttk.Button(top, text="Azzera la mappatura attuale", command=self.reset_current).pack(side="right")
+            of = ttk.LabelFrame(self, text="Salvataggio automatico", padding=8)
+            of.pack(fill="x", padx=10, pady=6)
+            ttk.Checkbutton(of, text="Al termine di ogni PCAP e di ogni cartella salva la sessione "
+                                     "(nella libreria; se cifrata, per le cartelle anche accanto all'output)",
+                            variable=app.sess_auto).pack(anchor="w")
+            ttk.Checkbutton(of, text="Cifra con password (chiesta una volta, tenuta in memoria finche' il programma "
+                                     "resta aperto)", variable=app.sess_encrypt,
+                            command=self._enc_toggled).pack(anchor="w")
+            ttk.Label(of, style="Muted.TLabel", wraplength=820, justify="left", text=(
+                "Una sessione contiene i dati ORIGINALI: senza password sono leggibili da chiunque abbia il file. "
+                "Con la cifratura il nome del file elaborato resta dentro la parte protetta.")).pack(anchor="w")
+            fr = ttk.Frame(self, padding=(10, 0))
+            fr.pack(fill="both", expand=True)
+            cols = ("name", "kind", "created", "entries", "enc")
+            self.tree = ttk.Treeview(fr, columns=cols, show="headings", selectmode="browse")
+            for c, w, lab, an in (("name", 330, "Sessione", "w"), ("kind", 80, "Tipo", "w"),
+                                  ("created", 140, "Creata", "w"), ("entries", 70, "Voci", "e"),
+                                  ("enc", 80, "Cifrata", "center")):
+                self.tree.heading(c, text=lab)
+                self.tree.column(c, width=w, anchor=an, stretch=(c == "name"))
+            ys = ttk.Scrollbar(fr, command=self.tree.yview)
+            self.tree.configure(yscrollcommand=ys.set)
+            ys.pack(side="right", fill="y")
+            self.tree.pack(fill="both", expand=True)
+            self.tree.bind("<Double-1>", lambda e: self.load())
+            b1 = ttk.Frame(self, padding=(10, 6, 10, 0))
+            b1.pack(fill="x")
+            ttk.Button(b1, text="Carica (sostituisce)", style="Accent.TButton", command=self.load).pack(side="left")
+            ttk.Button(b1, text="Unisci alla mappatura attuale", command=self.merge).pack(side="left", padx=6)
+            ttk.Button(b1, text="⟲ Ripristina una risposta AI con questa…", command=self.restore_with).pack(side="left")
+            b2 = ttk.Frame(self, padding=(10, 4, 10, 4))
+            b2.pack(fill="x")
+            ttk.Button(b2, text="Rinomina…", command=self.rename).pack(side="left")
+            ttk.Button(b2, text="Elimina…", command=self.delete).pack(side="left", padx=6)
+            ttk.Button(b2, text="Importa da file…", command=self.import_file).pack(side="left")
+            ttk.Button(b2, text="Salva la mappatura attuale…", command=self.save_current).pack(side="left", padx=6)
+            ttk.Button(b2, text="📂 Apri cartella", command=lambda: open_folder(sessions_dir())).pack(side="left")
+            self.refresh()
+
+        # -- elenco
+        def _enc_toggled(self):
+            if self.app.sess_encrypt.get():
+                if not self.app.ensure_session_password(self):
+                    self.app.sess_encrypt.set(False)
+            else:
+                self.app.session_pw = None
+
+        def refresh(self):
+            app = self.app
+            n = len(app.engine.faker.rows)
+            self.active_lbl.configure(text=f"Mappatura attuale: {n:,} voci" + (f"  ·  ultima sessione salvata: "
+                                      f"{os.path.basename(app.last_session)}" if app.last_session else ""))
+            keep = None
+            sel = self.tree.selection()
+            if sel and int(sel[0]) < len(self.items):
+                keep = self.items[int(sel[0])]["path"]
+            self.items = session_list()
+            self.tree.delete(*self.tree.get_children())
+            for k, it in enumerate(self.items):
+                self.tree.insert("", "end", iid=str(k), values=(
+                    it["name"], SESSION_KINDS.get(it["kind"], it["kind"] or "-"), it["created"][:16],
+                    f"{it['entries']:,}", "sì" if it["encrypted"] else "no"))
+                if it["path"] == keep:
+                    self.tree.selection_set(str(k))
+            self.status.set(f"{len(self.items)} sessioni in {sessions_dir(False)}" if self.items else
+                            f"Nessuna sessione salvata in {sessions_dir(False)}")
+
+        def _sel(self):
+            s = self.tree.selection()
+            if not s:
+                messagebox.showinfo("Sessioni", "Seleziona una sessione dall'elenco.", parent=self)
+                return None
+            return self.items[int(s[0])]
+
+        # -- azioni
+        def load(self):
+            it = self._sel()
+            if not it:
+                return
+            if self.app.engine.faker.rows and not messagebox.askyesno(
+                    "Carica sessione", "La mappatura attuale verra' sostituita da quella della sessione.\n"
+                                       "(Per tenere entrambe usa «Unisci».)\nContinuo?", parent=self):
+                return
+            st = session_state_interactive(self.app, self, it["path"])
+            if st is None:
+                return
+            try:
+                self.app.engine.load_state(st)
+            except (ValueError, TypeError, KeyError) as e:
+                messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                return
+            self.app.persist.set(True)
+            self.app._refresh_map()
+            self.refresh()
+            self.status.set(f"Caricata «{it['name']}»: {len(self.app.engine.faker.rows):,} voci.")
+
+        def merge(self):
+            it = self._sel()
+            if not it:
+                return
+            st = session_state_interactive(self.app, self, it["path"])
+            if st is None:
+                return
+            try:
+                added, conflicts = self.app.engine.merge_state(st)
+            except (ValueError, TypeError, KeyError) as e:
+                messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                return
+            self.app.persist.set(True)
+            self.app._refresh_map()
+            self.refresh()
+            msg = f"Unite {added:,} voci nuove da «{it['name']}»."
+            if conflicts:
+                msg += (f" {conflicts:,} voci in conflitto (stesso originale con falso diverso, o stesso falso per "
+                        "originali diversi) sono rimaste come nella mappatura attuale: per ripristinare quelle "
+                        "risposte usa «Ripristina una risposta AI con questa».")
+            self.status.set(msg)
+            if conflicts:
+                messagebox.showwarning("Unione", msg, parent=self)
+
+        def restore_with(self):
+            it = self._sel()
+            if it:
+                self.app.open_restore(it["path"])
+
+        def rename(self):
+            it = self._sel()
+            if not it:
+                return
+            new = simpledialog.askstring("Rinomina", "Nuovo nome della sessione:", initialvalue=it["name"], parent=self)
+            if not new or new.strip() == it["name"]:
+                return
+            try:
+                os.replace(it["path"], session_unique_path(os.path.dirname(it["path"]), new.strip()))
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def delete(self):
+            it = self._sel()
+            if not it or not messagebox.askyesno(
+                    "Elimina", f"Eliminare «{it['name']}»?\nSenza di essa non potrai piu' ripristinare le risposte "
+                               "dell'AI relative a quell'elaborazione.", icon="warning", parent=self):
+                return
+            try:
+                os.remove(it["path"])
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def import_file(self):
+            p = filedialog.askopenfilename(parent=self, title="Importa sessione",
+                                           filetypes=[("Sessione", "*.json"), ("Tutti i file", "*.*")])
+            if not p:
+                return
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    info = session_info(fh.read())
+                if info is None:
+                    messagebox.showerror("Sessione", "Non e' un file di sessione di Prompt Anonymizer.", parent=self)
+                    return
+                shutil.copy2(p, session_unique_path(sessions_dir(), os.path.splitext(os.path.basename(p))[0]))
+            except (OSError, UnicodeDecodeError) as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def save_current(self):
+            app = self.app
+            st = app.engine.faker.export_state()
+            if not st["rows"]:
+                messagebox.showinfo("Sessione", "La mappatura attuale e' vuota.", parent=self)
+                return
+            name = simpledialog.askstring("Salva sessione", "Nome della sessione:",
+                                          initialvalue=session_default_label("mappatura", "", False), parent=self)
+            if not name:
+                return
+            pw = app.session_pw if app.sess_encrypt.get() else None
+            if not pw:
+                pw = simpledialog.askstring("Password (facoltativa)", "Password per cifrare la sessione "
+                                            "(vuoto = in chiaro):", show="*", parent=self)
+                if pw is None:
+                    return
+            try:
+                session_write(session_unique_path(sessions_dir(), name.strip()), st, pw or None,
+                              {"kind": "mappatura"})
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def reset_current(self):
+            if self.app.engine.faker.rows and not messagebox.askyesno(
+                    "Azzera", "Azzerare la mappatura attuale?\nSe non e' salvata in una sessione, non potrai "
+                              "ripristinare le risposte dell'AI.", icon="warning", parent=self):
+                return
+            self.app.reset_map()
+            self.refresh()
+
+    class RestoreWindow(tk.Toplevel):
+        """Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
+        oppure con una sessione salvata."""
+        CURRENT = "Mappatura attuale"
+
+        def __init__(self, app, session_path=None):
+            super().__init__(app)
+            self.app = app
+            self.title("Ripristina i dati originali (risposta dell'AI)")
+            self.configure(bg=THEME["bg"])
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1000, sw - 60)}x{min(680, sh - 110)}+50+50")
+            self.minsize(760, 460)
+            self.sessions = []
+            self._cache = {}            # percorso sessione -> Faker (una sola decifratura)
+            self._warned = set()
+            gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w", wraplength=960).pack(
+                fill="x", side="bottom", padx=10, pady=4)
+            top = ttk.Frame(self, padding=(10, 8))
+            top.pack(fill="x")
+            ttk.Label(top, text="Mappatura da usare:").pack(side="left")
+            self.map_var = tk.StringVar()
+            self.map_box = ttk.Combobox(top, state="readonly", textvariable=self.map_var, width=52)
+            self.map_box.pack(side="left", padx=6)
+            ttk.Button(top, text="Altro file…", command=self.pick_file).pack(side="left")
+            ttk.Button(top, text="Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
+            self.nums = tk.BooleanVar(value=app.restore_numbers.get())
+            ttk.Checkbutton(top, text="Ripristina anche i numeri", variable=self.nums).pack(side="left", padx=10)
+            nb = ttk.Notebook(self)
+            nb.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+            t1, t2 = ttk.Frame(nb, padding=6), ttk.Frame(nb, padding=6)
+            nb.add(t1, text="Testo o file")
+            nb.add(t2, text="Cartella")
+            # -- testo
+            ttk.Label(t1, text="Incolla qui la risposta dell'AI (con i dati finti):").pack(anchor="w")
+            self.src = ScrolledText(t1, wrap="word", height=8, font=app._mono(), undo=True)
+            self.src.pack(fill="both", expand=True)
+            rb = ttk.Frame(t1)
+            rb.pack(fill="x", pady=4)
+            ttk.Button(rb, text="⟲ Ripristina", style="Accent.TButton", command=self.run_text).pack(side="left")
+            ttk.Button(rb, text="Apri file…", command=self.open_text).pack(side="left", padx=6)
+            ttk.Button(rb, text="Copia", command=self.copy).pack(side="left")
+            ttk.Button(rb, text="Salva…", command=self.save).pack(side="left", padx=6)
+            ttk.Button(rb, text="Ripristina un file e salva…", command=self.run_file).pack(side="left", padx=6)
+            ttk.Label(t1, text="Risposta con i dati originali:").pack(anchor="w")
+            self.dst = ScrolledText(t1, wrap="word", height=8, font=app._mono())
+            self.dst.pack(fill="both", expand=True)
+            # -- cartella
+            ttk.Label(t2, style="Muted.TLabel", wraplength=900, justify="left", text=(
+                "Ripristina tutti i file di testo di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…), "
+                "mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
+                "cartella.")).pack(anchor="w", pady=(0, 6))
+            self.in_var, self.out_var = tk.StringVar(), tk.StringVar()
+            for lab, var, cmd in (("Cartella con le risposte dell'AI", self.in_var, self.pick_in),
+                                  ("Cartella di output", self.out_var, self.pick_out)):
+                fr = ttk.Frame(t2)
+                fr.pack(fill="x", pady=2)
+                ttk.Label(fr, text=lab, width=32).pack(side="left")
+                ttk.Entry(fr, textvariable=var).pack(side="left", fill="x", expand=True)
+                ttk.Button(fr, text="Sfoglia…", command=cmd).pack(side="left", padx=4)
+            fb = ttk.Frame(t2)
+            fb.pack(fill="x", pady=6)
+            self.go = ttk.Button(fb, text="⟲ Ripristina la cartella", style="Accent.TButton", command=self.run_folder)
+            self.go.pack(side="left")
+            self.log = ScrolledText(t2, wrap="none", height=12, font=app._mono(), state="disabled")
+            self.log.pack(fill="both", expand=True)
+            self._fill_maps(session_path)
+
+        # -- mappatura da usare
+        def _fill_maps(self, select=None):
+            self.sessions = session_list()
+            names = [f"{self.CURRENT} ({len(self.app.engine.faker.rows):,} voci)"]
+            names += [f"{it['name']}  ·  {SESSION_KINDS.get(it['kind'], '-')}  ·  {it['entries']:,} voci"
+                      + ("  ·  cifrata" if it["encrypted"] else "") for it in self.sessions]
+            self.map_box.configure(values=names)
+            self.paths = [None] + [it["path"] for it in self.sessions]
+            idx = 0
+            if select:
+                if select not in self.paths:
+                    self.paths.append(select)
+                    names.append(os.path.basename(select))
+                    self.map_box.configure(values=names)
+                idx = self.paths.index(select)
+            self.map_box.current(idx)
+
+        def pick_file(self):
+            p = filedialog.askopenfilename(parent=self, title="File di sessione",
+                                           filetypes=[("Sessione", "*.json"), ("Tutti i file", "*.*")])
+            if p:
+                self._fill_maps(p)
+
+        def _warn_dups(self, f):
+            """Sessioni create con versioni precedenti possono avere lo stesso falso per piu' originali."""
+            if id(f) in self._warned:
+                return
+            self._warned.add(id(f))
+            d = f.duplicates()
+            if d:
+                ex = "; ".join(f"{k} ← {' / '.join(v[:3])}" for k, v in list(d.items())[:3])
+                messagebox.showwarning(
+                    "Mappatura ambigua",
+                    f"{len(d):,} valori finti corrispondono a piu' originali (la sessione e' stata creata con una "
+                    f"versione precedente del programma). Il ripristino di quei valori puo' dare l'originale "
+                    f"sbagliato.\n\nEsempi: {ex}\n\nLe nuove elaborazioni non hanno questo problema: rigenera i "
+                    "file se puoi.", parent=self)
+
+        def _faker(self):
+            """Faker da usare per il ripristino (None se annullato)."""
+            i = self.map_box.current()
+            path = self.paths[i] if 0 <= i < len(self.paths) else None
+            if path is None:
+                if not self.app.engine.faker.rows:
+                    messagebox.showinfo("Ripristino", "La mappatura attuale e' vuota: scegli una sessione salvata "
+                                                      "(o carica un file di sessione).", parent=self)
+                    return None
+                self._warn_dups(self.app.engine.faker)
+                return self.app.engine.faker
+            if path not in self._cache:
+                st = session_state_interactive(self.app, self, path)
+                if st is None:
+                    return None
+                try:
+                    f = Faker()
+                    f.import_state(st)
+                except (ValueError, TypeError, KeyError) as e:
+                    messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                    return None
+                self._cache[path] = f
+            self._warn_dups(self._cache[path])
+            return self._cache[path]
+
+        # -- testo / file
+        def run_text(self):
+            f = self._faker()
+            if f is None:
+                return
+            stats = [0]
+            out = f.restore(self.src.get("1.0", "end-1c"), self.nums.get(), stats)
+            self.dst.delete("1.0", "end")
+            self.dst.insert("1.0", out)
+            self.status.set(f"{stats[0]:,} valori originali reinseriti." if stats[0] else
+                            "Nessun valore da ripristinare: la mappatura scelta e' quella giusta per questa risposta?")
+
+        def open_text(self):
+            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI")
+            if not p:
+                return
+            try:
+                blocks, _e, _b, _er = open_text_source(p)
+                text = "".join(b for b, _f in blocks)
+            except OSError as e:
+                messagebox.showerror("Ripristino", str(e), parent=self)
+                return
+            self.src.delete("1.0", "end")
+            self.src.insert("1.0", text)
+            self.run_text()
+
+        def copy(self):
+            self.clipboard_clear()
+            self.clipboard_append(self.dst.get("1.0", "end-1c"))
+            self.status.set("Testo ripristinato copiato.")
+
+        def save(self):
+            p = filedialog.asksaveasfilename(parent=self, defaultextension=".txt", title="Salva il testo ripristinato")
+            if p:
+                with open(p, "w", encoding="utf-8", errors="replace", newline="") as fh:
+                    fh.write(self.dst.get("1.0", "end-1c"))
+
+        def run_file(self):
+            f = self._faker()
+            if f is None:
+                return
+            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI")
+            if not p:
+                return
+            base, ext = os.path.splitext(p)
+            q = filedialog.asksaveasfilename(parent=self, title="Salva il file ripristinato",
+                                             initialfile=os.path.basename(base) + "_ripristinato" + ext)
+            if not q:
+                return
+            if os.path.abspath(q) == os.path.abspath(p):
+                messagebox.showerror("Ripristino", "Scegli un file di destinazione diverso dall'originale.", parent=self)
+                return
+            try:
+                n = restore_file(f, p, q, self.nums.get())
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Ripristino", str(e), parent=self)
+                return
+            self.status.set(f"{n:,} valori originali reinseriti → {q}")
+
+        # -- cartella
+        def pick_in(self):
+            d = filedialog.askdirectory(parent=self, title="Cartella con le risposte dell'AI")
+            if d:
+                self.in_var.set(d)
+                if not self.out_var.get():
+                    self.out_var.set(d.rstrip("/\\") + "_ripristinato")
+
+        def pick_out(self):
+            d = filedialog.askdirectory(parent=self, title="Cartella di output")
+            if d:
+                self.out_var.set(d)
+
+        def _log(self, line):
+            self.log.configure(state="normal")
+            self.log.insert("end", line + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+
+        def run_folder(self):
+            src, dst = self.in_var.get().strip(), self.out_var.get().strip()
+            if not src or not os.path.isdir(src) or not dst:
+                messagebox.showerror("Ripristino", "Scegli la cartella delle risposte e quella di output.", parent=self)
+                return
+            if os.path.abspath(src) == os.path.abspath(dst):
+                messagebox.showerror("Ripristino", "L'output deve essere diverso dalla cartella di origine.", parent=self)
+                return
+            if self.app.busy:
+                self.status.set("Un'altra elaborazione e' in corso.")
+                return
+            f = self._faker()
+            if f is None:
+                return
+            numbers = self.nums.get()
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+
+            def func(progress, cancel):
+                return restore_folder(f, src, dst, numbers, cancel, progress)
+
+            def done(res, err):
+                if err is not None:
+                    self.status.set("Annullato." if isinstance(err, Cancelled) else f"Errore: {err}")
+                    return
+                ok = [r for r in res if r[1] == "ok"]
+                for rel, st, info in res:
+                    self._log(f"{st:8} {rel}" + (f"  ({info:,} valori)" if st == "ok" else f"  ({info})"))
+                tot = sum(r[2] for r in ok)
+                self.status.set(f"{len(ok)} file ripristinati ({tot:,} valori) → {dst}")
+                if ok and not tot:
+                    self.status.set(self.status.get() + " — nessun valore trovato: mappatura sbagliata?")
+            self.app._run_task("Ripristino la cartella", func, done, True)
+
+
     class PcapWindow(tk.Toplevel):
         """Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato."""
         def __init__(self, app):
             super().__init__(app)
             self.app = app
             self.title("PCAP → testo anonimizzato per l'AI")
-            self.geometry("1180x760")
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1180, sw - 60)}x{min(760, sh - 110)}+30+30")
+            self.minsize(860, 480)
             self.configure(bg=THEME["bg"])
             self.path = None
             self.result = None
@@ -5020,6 +6812,9 @@ if tk is not None:
             self.vars, self.rule_vars = {}, {}
             pc = self._pcfg()
             gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(
+                fill="x", side="bottom", padx=10, pady=4)          # per prima: resta visibile anche con finestra bassa
             bar = ttk.Frame(self, padding=(10, 8))
             bar.pack(fill="x")
             ttk.Button(bar, text="📂 Apri pcap/pcapng…", style="Accent.TButton", command=self.open_pcap).pack(side="left")
@@ -5027,6 +6822,8 @@ if tk is not None:
             ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
+            ttk.Button(bar, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
             self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
             self.file_lbl.pack(side="left", padx=10)
             body = ttk.PanedWindow(self, orient="horizontal")
@@ -5065,7 +6862,7 @@ if tk is not None:
             of = ttk.LabelFrame(tab1, text="Report", padding=8)
             of.pack(fill="x", pady=6)
             self.combos = {}
-            for k, lab in (("engine", "Motore"), ("detail", "Livello di dettaglio"),
+            for k, lab in (("engine", "Motore"), ("zeek", "Zeek (analisi aggiuntiva)"), ("detail", "Livello di dettaglio"),
                            ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti")):
                 ttk.Label(of, text=lab).pack(anchor="w")
                 v = tk.StringVar(value=dict(PCAP_CHOICES[k])[pc[k]])
@@ -5087,6 +6884,16 @@ if tk is not None:
             self.ts_lbl.pack(anchor="w")
             self.ts_var.trace_add("write", lambda *_: self._ts_changed())
             self._ts_changed()
+            zf = ttk.LabelFrame(tab3, text="Zeek (facoltativo)", padding=8)
+            zf.pack(fill="x", pady=(8, 0))
+            self.zk_lbl = ttk.Label(zf, text="Rilevo…", style="Muted.TLabel", wraplength=320, justify="left")
+            self.zk_lbl.pack(anchor="w")
+            zr = ttk.Frame(zf)
+            zr.pack(fill="x", pady=3)
+            ttk.Button(zr, text="Rileva", command=lambda: self.detect_zeek(True)).pack(side="left")
+            self.zk_pull = ttk.Button(zr, text="Scarica immagine Docker…", command=self.pull_zeek)
+            self.zk_pull.pack(side="left", padx=4)
+            self.after(300, lambda: self.detect_zeek(False))
             ttk.Label(tab3, style="Muted.TLabel", wraplength=340, justify="left", text=(
                 "Il pcap non viene modificato né riscritto: si ottiene un report testuale (riepilogo, flussi, DNS, "
                 "HTTP, TLS, altri protocolli, anteprime, anomalie, pacchetti) con dati falsi coerenti con il resto "
@@ -5121,8 +6928,7 @@ if tk is not None:
                     t.bind(ev, lambda e, i=len(self.texts): self._popup(i, e))
                 self.texts.append(t)
             self.orig, self.out = self.texts
-            self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
-            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(fill="x", padx=10, pady=4)
+
 
         # -- profilo scelto in questa finestra
         def _prof_data(self):
@@ -5429,6 +7235,47 @@ if tk is not None:
             self.ts_lbl.configure(text=(f"Trovato: {exe}" if exe else
                                         "Non trovato: uso il lettore interno (funziona lo stesso, con meno dettagli)."))
 
+        def detect_zeek(self, refresh=False):
+            """Controlla in un thread (docker/wsl possono impiegare qualche secondo)."""
+            self.zk_lbl.configure(text="Controllo Zeek (locale, WSL, Docker)…")
+
+            def work():
+                try:
+                    txt = zeek_status_text(self.pc_zeek_mode(), refresh)
+                    can = zeek_probe()["docker"].get("can_pull", False)
+                except Exception as e:                      # mai bloccare la GUI per un controllo
+                    txt, can = f"Controllo non riuscito: {e}", False
+                try:
+                    self.after(0, lambda: self._zeek_shown(txt, can))
+                except (tk.TclError, RuntimeError):
+                    pass
+            threading.Thread(target=work, daemon=True).start()
+
+        def pc_zeek_mode(self):
+            v = self.combos["zeek"].get()
+            return next((val for val, lab in PCAP_CHOICES["zeek"] if lab == v), "off")
+
+        def _zeek_shown(self, txt, can_pull):
+            try:
+                self.zk_lbl.configure(text=txt)
+                self.zk_pull.configure(state="normal" if can_pull else "disabled")
+            except tk.TclError:
+                pass
+
+        def pull_zeek(self):
+            if not messagebox.askyesno("Zeek in Docker", f"Scaricare l'immagine {ZEEK_IMAGE}?\n"
+                                       "Sono circa 1 GB, una volta sola. Serve connessione a Internet.", parent=self):
+                return
+
+            def done(val, err):
+                if err is not None:
+                    self.status.set("Download annullato." if isinstance(err, Cancelled) else f"Errore: {err}")
+                else:
+                    self.status.set(val[1])
+                self.detect_zeek(True)
+            self.app._run_task("Scarico l'immagine di Zeek", lambda prog, cancel: zeek_pull_image(cancel, prog), done,
+                               True)
+
         def browse_ts(self):
             p = filedialog.askopenfilename(title="Percorso di tshark", parent=self)
             if p:
@@ -5461,6 +7308,9 @@ if tk is not None:
             exe = find_tshark(app.tshark_path)
             engine = app.engine
             cached = (not reload and self.loaded is not None and self.loaded.key == pcap_key(path, cfg, exe))
+            if not cached and not app.ensure_session_password(self):
+                self.status.set("Annullato: serve la password per cifrare la sessione (o disattiva la cifratura).")
+                return
             if reset and not cached:
                 engine.reset()
             if cached and self._small():          # pcap medio-piccolo: rigenero subito dal testo letto
@@ -5482,8 +7332,13 @@ if tk is not None:
             if err is not None:
                 self._done(None, err)
                 return
+            fresh = self.loaded is not val[0]
             self.loaded = val[0]
             self._done(val[1], None)
+            if fresh:                      # appena letto dal file: la mappatura va conservata
+                msg = self.app.autosave_session("pcap", self.path or "")
+                if msg:
+                    self.status.set(self.status.get() + "  ·  " + msg)
 
         def _done(self, res, err):
             if err is not None:
@@ -5688,7 +7543,9 @@ if tk is not None:
             self.cancel_btn.pack(side="left", padx=6)
             self.open_btn = ttk.Button(btns, text="📂 Apri cartella di output", command=self.open_out, state="disabled")
             self.open_btn.pack(side="left")
-            ttk.Button(btns, text="Salva sessione (mappatura)…", command=app.save_session).pack(side="left", padx=6)
+            ttk.Button(btns, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
+            ttk.Button(btns, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left")
+            ttk.Checkbutton(btns, text="Salva la sessione al termine", variable=app.sess_auto).pack(side="left", padx=8)
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
@@ -5797,8 +7654,9 @@ if tk is not None:
             for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 cv.bind(ev, lambda e: cv.yview_scroll(-1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0)
                                                      else 1, "units"))
-            for i, (k, lab) in enumerate((("engine", "Motore"), ("detail", "Livello di dettaglio"),
-                                          ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti"))):
+            for i, (k, lab) in enumerate((("engine", "Motore"), ("zeek", "Zeek (analisi aggiuntiva)"),
+                                          ("detail", "Livello di dettaglio"), ("time", "Tempi"),
+                                          ("unknown", "Contenuti non riconosciuti"))):
                 fr = ttk.Frame(inner)
                 fr.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 16), pady=(0, 4))
                 ttk.Label(fr, text=lab).pack(anchor="w")
@@ -5812,10 +7670,10 @@ if tk is not None:
                 v = tk.BooleanVar(value=False)
                 v.trace_add("write", lambda *_a: self._pcap_changed())
                 self.pc_vars[k] = v
-                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=2 + i // 2, column=i % 2, sticky="w",
+                ttk.Checkbutton(inner, text=lab.strip(), variable=v).grid(row=3 + i // 2, column=i % 2, sticky="w",
                                                                          padx=(0, 16))
             ttk.Button(inner, text="Regole e liste avanzate PCAP…", command=self._open_pcap_win).grid(
-                row=2 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
+                row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2, column=0, sticky="w", pady=6)
             ttk.Label(inner, style="Muted.TLabel", wraplength=420, justify="left", text=(
                 "«Molto dettagliato» produce report molto lunghi. Dopo l'elaborazione la colonna «Copertura pcap» "
                 "dice quanto del file originale è nel report.")).grid(row=3 + (len(PCAP_FIELD_LABELS) + 1) // 2,
@@ -5952,6 +7810,9 @@ if tk is not None:
                 return
             opts, custom, ignore, pcap_cfg = self._params()
             reset = not app.persist.get()
+            if not app.ensure_session_password(self):
+                self.info.set("Annullato: serve la password per cifrare la sessione (o disattiva la cifratura).")
+                return
             exe = find_tshark(app.tshark_path)
             self.cancel_ev, self.q = threading.Event(), queue.Queue()
             self.running, app.busy = True, True
@@ -6076,7 +7937,13 @@ if tk is not None:
                 except OSError:
                     pass
             app._refresh_map()
-            app.status.set("Cartella elaborata. La mappatura è in memoria: salva la sessione se ti serve dopo.")
+            msg = ""
+            if done_ok:
+                msg = app.autosave_session("cartella", os.path.basename(self.src_var.get().rstrip("/\\")),
+                                           self.dst_var.get() if os.path.isdir(self.dst_var.get()) else None)
+            app.status.set("Cartella elaborata. " + (msg or "La mappatura e' in memoria: apri «Sessioni» per salvarla."))
+            if msg:
+                self.eta.set(f"Output: {self.dst_var.get()}  ·  {msg}")
 
         def open_out(self):
             d = self.dst_var.get()
@@ -6117,6 +7984,12 @@ if tk is not None:
             self.persist = tk.BooleanVar(value=True)
             self.restore_numbers = tk.BooleanVar(value=True)
             self.verify_on = tk.BooleanVar(value=True)
+            self.sess_auto = tk.BooleanVar(value=True)       # salva la sessione al termine di PCAP/cartelle
+            self.sess_encrypt = tk.BooleanVar(value=False)
+            self.session_pw = None                           # password in memoria (mai su disco)
+            self.last_session = ""
+            self.sessions_win = None
+            self.restore_win = None
             self.num_decimals = tk.StringVar(value=dict(NUM_DECIMALS)[DEFAULT_NUM["decimals"]])
             self.num_mode = tk.StringVar(value=dict(NUM_MODES)[DEFAULT_NUM["mode"]])
             self.num_scale = tk.IntVar(value=DEFAULT_NUM["scale_pct"])
@@ -6310,7 +8183,8 @@ if tk is not None:
             b2b.pack(fill="x", pady=(4, 0))
             ttk.Button(b2b, text="💾 Salva sessione…", command=self.save_session).pack(side="left")
             ttk.Button(b2b, text="📂 Carica sessione…", command=self.load_session).pack(side="left", padx=6)
-            ttk.Label(b2b, text="per ripristinare le risposte anche dopo aver chiuso il programma",
+            ttk.Button(b2b, text="🗂 Gestisci sessioni…", command=self.open_sessions).pack(side="left")
+            ttk.Label(b2b, text="  per ripristinare le risposte anche dopo aver chiuso il programma",
                       style="Muted.TLabel").pack(side="left")
 
             t3 = ttk.Frame(nb, padding=4)
@@ -6324,6 +8198,7 @@ if tk is not None:
             ttk.Button(rb, text="Copia", command=self.copy_restored).pack(side="left", padx=6)
             ttk.Checkbutton(rb, text="Ripristina anche i numeri",
                             variable=self.restore_numbers).pack(side="left", padx=10)
+            ttk.Button(rb, text="File / cartella / altra sessione…", command=self.open_restore).pack(side="left")
             ttk.Label(t3, text="Risposta con i dati originali:").pack(anchor="w")
             self.restored = self._text(t3, height=10)
             self.restored.pack(fill="both", expand=True)
@@ -6576,6 +8451,7 @@ if tk is not None:
                     "persist_mapping": self.persist.get(),
                     "restore_numbers": self.restore_numbers.get(),
                     "verify_before_copy": self.verify_on.get(),
+                    "session_auto": self.sess_auto.get(), "session_encrypt": self.sess_encrypt.get(),
                     "autosave": self.autosave.get(), "geometry": self.geometry(),
                     "tshark_path": self.tshark_path}
 
@@ -6594,7 +8470,8 @@ if tk is not None:
             self.tshark_path = cfg.get("tshark_path", "")
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
-                             (self.verify_on, "verify_before_copy")):
+                             (self.verify_on, "verify_before_copy"), (self.sess_auto, "session_auto"),
+                             (self.sess_encrypt, "session_encrypt")):
                 if isinstance(cfg.get(key), bool):
                     var.set(cfg[key])
             geo = cfg.get("geometry")
@@ -7343,6 +9220,60 @@ if tk is not None:
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(self._map_json())
 
+        # -- libreria di sessioni: salvataggio automatico, finestre «Sessioni» e «Ripristina» ----------
+        def ensure_session_password(self, parent):
+            """Se il salvataggio automatico e' cifrato e manca la password, la chiede (due volte). False se annullato."""
+            if not (self.sess_auto.get() and self.sess_encrypt.get()) or self.session_pw:
+                return True
+            while True:
+                pw = simpledialog.askstring("Password delle sessioni",
+                                            "Password per cifrare le sessioni salvate automaticamente.\n"
+                                            "Non viene scritta su disco: senza di essa non potrai riaprirle.",
+                                            show="*", parent=parent)
+                if not pw:
+                    return False
+                pw2 = simpledialog.askstring("Password delle sessioni", "Ripeti la password:", show="*", parent=parent)
+                if pw2 is None:
+                    return False
+                if pw == pw2:
+                    self.session_pw = pw
+                    return True
+                messagebox.showerror("Sessione", "Le due password non coincidono.", parent=parent)
+
+        def autosave_session(self, kind, source="", extra_dir=None):
+            """Salva la mappatura attuale nella libreria (e accanto all'output). Restituisce una frase di stato."""
+            if not self.sess_auto.get():
+                return ""
+            st = self.engine.faker.export_state()
+            if not st["rows"]:
+                return ""
+            pw = self.session_pw if self.sess_encrypt.get() else None
+            if self.sess_encrypt.get() and not pw:
+                return "Sessione NON salvata: manca la password."
+            try:
+                paths = session_autosave(st, kind, source, pw, extra_dir)
+            except OSError as e:
+                return f"Sessione non salvata: {e}"
+            self.last_session = paths[0]
+            if self.sessions_win is not None and self.sessions_win.winfo_exists():
+                self.sessions_win.refresh()
+            return (f"Sessione salvata ({len(st['rows']):,} voci" + (", cifrata" if pw else ", IN CHIARO") +
+                    f"): {os.path.basename(paths[0])}")
+
+        def open_sessions(self):
+            if self.sessions_win is not None and self.sessions_win.winfo_exists():
+                self.sessions_win.refresh()
+                self.sessions_win.lift()
+                return
+            self.sessions_win = SessionsWindow(self)
+
+        def open_restore(self, session_path=None):
+            if self.restore_win is not None and self.restore_win.winfo_exists():
+                self.restore_win._fill_maps(session_path)
+                self.restore_win.lift()
+                return
+            self.restore_win = RestoreWindow(self, session_path)
+
         # -- sessione: salva / ricarica la mappatura (opzionalmente con password) ----------
         def save_session(self):
             f = self.engine.faker
@@ -7438,6 +9369,69 @@ def main():
         for n in cfg["profiles"]:
             print(("* " if n == cfg["active_profile"] else "  ") + n)
         return
+    if "--zeek-status" in sys.argv:
+        print(zeek_status_text("auto", True))
+        return
+    if "--zeek-pull" in sys.argv:
+        ok, msg = zeek_pull_image()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if "--sessions" in sys.argv:
+        for it in session_list():
+            print(f"{it['created'][:16]}  {it['entries']:>7,} voci  {'cifrata' if it['encrypted'] else 'chiaro '}  "
+                  f"{SESSION_KINDS.get(it['kind'], it['kind'] or '-'):9} {it['path']}")
+        return
+    if "--restore" in sys.argv:
+        # --restore FILE|CARTELLA --session SESSIONE.json [-o OUTPUT] [--no-numbers]
+        args = [a for a in sys.argv[1:] if a != "--restore"]
+        no_num = "--no-numbers" in args
+        args = [a for a in args if a != "--no-numbers"]
+
+        def take(flag):
+            if flag in args:
+                k = args.index(flag)
+                v = args[k + 1] if k + 1 < len(args) else None
+                del args[k:k + 2]
+                return v
+        sess, out_path = take("--session"), take("-o")
+        if not sess or len(args) != 1:
+            print("Uso: --restore FILE|CARTELLA --session SESSIONE.json [-o OUTPUT] [--no-numbers]\n"
+                  "     (password della sessione: variabile PA_SESSION_PASSWORD, altrimenti la chiede)", file=sys.stderr)
+            sys.exit(2)
+        src = args[0]
+        try:
+            with open(sess, "r", encoding="utf-8") as fh:
+                text = fh.read()
+            pw = None
+            if session_is_encrypted(text):
+                pw = os.environ.get("PA_SESSION_PASSWORD") or __import__("getpass").getpass("Password della sessione: ")
+            fk = Faker()
+            fk.import_state(session_loads(text, pw))
+        except (OSError, SessionError, ValueError, TypeError, KeyError) as e:
+            print(f"Sessione non valida: {e}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            if os.path.isdir(src):
+                dst = out_path or src.rstrip("/\\") + "_ripristinato"
+                if os.path.abspath(dst) == os.path.abspath(src):
+                    print("L'output deve essere diverso dalla cartella di origine.", file=sys.stderr)
+                    sys.exit(2)
+                tot = 0
+                for rel, st, info in restore_folder(fk, src, dst, not no_num):
+                    print(f"{st:8} {rel}" + (f"  ({info} valori)" if st == "ok" else f"  ({info})"), file=sys.stderr)
+                    tot += info if st == "ok" else 0
+                print(f"Ripristinati {tot} valori in {dst}", file=sys.stderr)
+            else:
+                if out_path:
+                    n = restore_file(fk, src, out_path, not no_num)
+                    print(f"Ripristinati {n} valori in {out_path}", file=sys.stderr)
+                else:
+                    blocks, _e, _b, _er = open_text_source(src)
+                    sys.stdout.buffer.write(fk.restore("".join(b for b, _f in blocks), not no_num).encode("utf-8", "replace"))
+        except OSError as e:
+            print(f"Errore: {e}", file=sys.stderr)
+            sys.exit(1)
+        return
     if "--pcap" in sys.argv:
         # --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]
         args = [a for a in sys.argv[1:] if a != "--pcap"]
@@ -7448,16 +9442,18 @@ def main():
                 v = args[k + 1] if k + 1 < len(args) else None
                 del args[k:k + 2]
                 return v
-        out_path, prof_name, eng = take("-o"), take("--profile"), take("--engine")
+        out_path, prof_name, eng, zeek_mode = take("-o"), take("--profile"), take("--engine"), take("--zeek")
         cfg = load_config() or default_config()
         prof = get_profile(cfg, prof_name)
         if prof is None or not args:
-            print("Uso: --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]",
-                  file=sys.stderr)
+            print("Uso: --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark] "
+                  "[--zeek off|auto|native|wsl|docker]", file=sys.stderr)
             sys.exit(2)
         pc = dict(prof["pcap"])
         if eng:
             pc["engine"] = eng
+        if zeek_mode:
+            pc["zeek"] = zeek_mode
         opts = dict(prof["options"])
         opts["num"] = dict(prof["number_options"])
         exe = find_tshark(cfg.get("tshark_path", ""))

@@ -11,7 +11,7 @@ import string
 import uuid
 from collections import Counter
 from .checks import _iban_num, cf_check, luhn_check_digit
-from .data_names import FAKE_CITIES, FAKE_FIRST, FAKE_LAST, FAKE_STREETS, PARTICLES, TOKEN_PREFIXES
+from .data_names import FAKE_CITIES, FAKE_FIRST, FAKE_LAST, FAKE_STREETS, PARTICLES, STOP, TOKEN_PREFIXES
 from .patterns import DEFAULT_NUM, MONTHS, MONTH_LOOKUP, RE_IPV4, RE_WORD
 from .textio import LIGHT_TEXT
 
@@ -64,8 +64,14 @@ def key_category(key):
             continue
         if cat in ("fullname", "first", "last") and any(w in NON_PERSON for w in words):
             continue
+        if cat in ("user", "fullname", "first", "last") and "agent" in words:      # User-Agent non e' una persona
+            continue
         return cat
     return None
+
+
+def is_stop_word(t):
+    return t in STOP
 
 
 def person_shape(v):
@@ -101,6 +107,7 @@ class Faker:
         self.num_opts = dict(DEFAULT_NUM)
         self.ipmap = {}     # prefisso IPv4 originale -> ottetto falso
         self.ipused = {}    # prefisso IPv4 falso -> ottetti gia' usati
+        self.avoid = frozenset()    # IP originali da non usare come falsi (es. tutti quelli di una cattura)
         self.text_nums = set()
         self.glued = set()   # falsi numerici seguiti dai decimali originali (modo "solo intera")
         self.loaded = False            # True se la mappatura arriva da una sessione caricata
@@ -205,6 +212,10 @@ class Faker:
             f = self._ph(label)
         else:
             f = self._gen(cat, orig)
+            for _ in range(40):
+                if f.lower() not in self.reverse or cat in ("ipmask", "num"):
+                    break
+                f = self._gen(cat, orig)
         self.map[key] = f
         self.reverse[f.lower()] = (orig, cat)
         self.rows.append((cat, orig, f))
@@ -246,7 +257,46 @@ class Faker:
         self.placeholders = bool(st.get("placeholders"))
         self.loaded = True
 
-    def restore(self, text, numbers=True):
+    def duplicates(self):
+        """Falsi assegnati a piu' originali (ripristino ambiguo): {falso: [originali]}. Vuoto = mappatura sana."""
+        seen = {}
+        for _cat, orig, fake in self.rows:
+            seen.setdefault(fake.lower(), []).append(orig)
+        return {f: o for f, o in seen.items() if len(set(o)) > 1}
+
+    def merge_state(self, st):
+        """Aggiunge a questa mappatura le voci di un'altra sessione senza toccare quelle gia' presenti.
+        Un conflitto (stesso originale con falso diverso, o stesso falso per originali diversi) tiene la voce
+        attuale. Restituisce (aggiunte, conflitti)."""
+        other = Faker()
+        other.import_state(st)
+        added = conflicts = 0
+        for cat, orig, fake in other.rows:
+            key = ("name", orig.lower()) if cat == "name" else (cat, orig.lower() if cat in LOWER_KEY else orig)
+            if key in self.map:
+                if self.map[key] != fake:
+                    conflicts += 1
+                continue
+            if fake.lower() in self.reverse:
+                conflicts += 1
+                continue
+            self.map[key] = fake
+            self.reverse[fake.lower()] = ((orig.title() if orig.isupper() else orig) if cat == "name" else orig, cat)
+            self.rows.append((cat, orig, fake))
+            added += 1
+        self.glued |= other.glued
+        for k, v in other.counter.items():
+            self.counter[k] = max(self.counter[k], v)
+        for k, v in other.ph_counter.items():
+            self.ph_counter[k] = max(self.ph_counter[k], v)
+        for k, v in other.ipmap.items():
+            self.ipmap.setdefault(k, v)
+        for k, v in other.ipused.items():
+            self.ipused.setdefault(k, set()).update(v)
+        return added, conflicts
+
+    def restore(self, text, numbers=True, stats=None):
+        """stats: lista [n] che, se data, conta i valori originali reinseriti."""
         fakes = [f for f, (_, c) in self.reverse.items() if numbers or c != "num"]
         if not fakes:
             return text
@@ -259,6 +309,8 @@ class Faker:
         fakes.sort(key=len, reverse=True)
 
         def rep(m):
+            if stats is not None:
+                stats[0] += 1
             orig, cat = self.reverse[m.group().lower()]
             if cat == "name" and not m.group().startswith("["):
                 g = m.group()
@@ -271,13 +323,24 @@ class Faker:
         # tranne quando e' nato attaccato ai decimali originali ("solo parte intera"):
         # per quelli (self.glued) il lookahead sui decimali non si applica.
         # Con mappature enormi la regex unica sarebbe lentissima da compilare: a gruppi.
-        out = text
+        hits = []
         for k in range(0, len(fakes), 3000):
             alts = [re.escape(f) + (r"(?![\w])" if f in self.glued else r"(?![\w])(?![.,]\d)")
                     for f in fakes[k:k + 3000]]
             pat = re.compile(r"(?<![\w])(?<!\d[.,])(?:" + "|".join(alts) + r")", re.I)
-            out = pat.sub(rep, out)
-        return out
+            hits.extend(pat.finditer(text))          # tutti sul testo di partenza: un valore ripristinato
+        if not hits:                                 # non puo' essere riletto come falso di un altro gruppo
+            return text
+        hits.sort(key=lambda m: (m.start(), -(m.end() - m.start())))
+        out, pos = [], 0
+        for m in hits:
+            if m.start() < pos:
+                continue
+            out.append(text[pos:m.start()])
+            out.append(rep(m))
+            pos = m.end()
+        out.append(text[pos:])
+        return "".join(out)
 
     # -- numeri, date, orari ---------------------------------------------------
     def _fake_num(self, orig):
@@ -448,6 +511,34 @@ class Faker:
             out.append(f)
         return out
 
+    def _ip_taken(self, f):
+        """Un IP falso non deve ripetere un falso gia' dato, ne' un originale gia' mappato o da evitare."""
+        return f.lower() in self.reverse or ("ip", f) in self.map or f in self.avoid
+
+    def _ip_overflow(self, parts):
+        """Falso unico quando la gerarchia per prefissi ha esaurito lo spazio (molti IP): privato resta privato,
+        pubblico va in 198.18.0.0/15 poi 100.64.0.0/10 (intervalli riservati, mai usati da host reali)."""
+        r = self.rng
+        a, b = parts[0], parts[1]
+        priv = a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+        for k in range(2000):
+            if priv:
+                c = r.choice(self._IP_POOL.get(a, (10, 172, 192)))
+                f = (f"{c}.{r.randint(16, 31)}" if c == 172 else "192.168" if c == 192 else f"10.{r.randint(0, 255)}")
+            elif k < 1200:
+                f = f"198.{r.choice((18, 19))}"
+            else:
+                f = f"100.{r.randint(64, 127)}"
+            f = f"{f}.{r.randint(0, 255)}.{r.randint(1, 254)}"
+            if not self._ip_taken(f):
+                return f
+        n = 0                                        # spazio quasi pieno: scansione ordinata
+        while True:
+            n += 1
+            f = f"100.{64 + (n >> 16) % 64}.{(n >> 8) & 255}.{n & 255 or 1}"
+            if not self._ip_taken(f):
+                return f
+
     def _pick_octet(self, i, v, out):
         r = self.rng
         if i == 0:
@@ -468,7 +559,8 @@ class Faker:
             f = r.randint(lo, hi)
             if f in used:
                 continue
-            if i == 3 and ".".join(map(str, out + [f])) in self.text_l:
+            if i == 3 and (".".join(map(str, out + [f])) in self.text_l or
+                           ".".join(map(str, out + [f])) in self.avoid):
                 continue
             break
         used.add(f)
@@ -505,7 +597,9 @@ class Faker:
             toks = orig.split(".")
             if len(toks) != 4 or not all(t.isdigit() and int(t) < 256 for t in toks):
                 return self._gen("code", orig)         # «IP» malformato (es. campo corrotto di un pcap)
-            return ".".join(str(x) for x in self._fake_ip_parts([int(t) for t in toks]))
+            parts = [int(t) for t in toks]
+            f = ".".join(str(x) for x in self._fake_ip_parts(parts))
+            return self._ip_overflow(parts) if self._ip_taken(f) else f
         if cat == "ipmask":
             toks = orig.split(".")
             fp = self._fake_ip_parts([int(t) if t.isdigit() else None for t in toks])
@@ -547,6 +641,8 @@ class Faker:
             return self._unique(g)
         if cat == "iban":
             compact = orig.replace(" ", "")
+            if not (compact.isascii() and compact.isalnum() and len(compact) >= 6):
+                return self._gen("code", orig)                      # non e' un vero IBAN (byte spuri in un pcap/file corrotto)
             cc = compact[:2]
 
             def g():

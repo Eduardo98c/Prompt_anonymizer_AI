@@ -20,7 +20,7 @@ python -m pip install --quiet --upgrade pip pyinstaller
 
 echo "[3/3] Creo l'eseguibile..."
 python -m PyInstaller --noconfirm --clean --onefile --windowed \
-    --name PromptAnonymizer --exclude-module spacy prompt_anonymizer.py
+    --paths . --name PromptAnonymizer --exclude-module spacy prompt_anonymizer_app.py
 
 echo
 echo "Fatto! Risultato in: $(pwd)/dist/"

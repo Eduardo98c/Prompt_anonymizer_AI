@@ -4,6 +4,7 @@
 AUTO-GENERATO da split_project.py a partire da prompt_anonymizer.py: NON modificare qui.
 Modifica il file unico e rigenera con:  python split_project.py"""
 
+import hashlib
 import ipaddress
 import struct
 from .pcap_dissect import _ip4, _ip6
@@ -226,15 +227,25 @@ def _tls_handshake(rec, tls):
             i += 1 + body[i]
             cl = (body[i] << 8) | body[i + 1]
             tls["ciphers"] = cl // 2
+            cs_all = [(body[k] << 8) | body[k + 1] for k in range(i + 2, min(len(body) - 1, i + 2 + cl), 2)]
+            tls["cipher_list"] = [c for c in cs_all if not _is_grease(c)]
+            tls["_ver"] = ver
             i += 2 + cl
             i += 1 + body[i]
             tls["chver"] = TLS_VERSIONS.get(ver, f"0x{ver:04x}")
             if i + 2 <= len(body):
                 el = (body[i] << 8) | body[i + 1]
                 j, end = i + 2, min(len(body), i + 2 + el)
+                ext_ids, groups, pfmts = [], [], []
                 while j + 4 <= end:
                     et, elen = (body[j] << 8) | body[j + 1], (body[j + 2] << 8) | body[j + 3]
                     ed = body[j + 4:j + 4 + elen]
+                    if not _is_grease(et):
+                        ext_ids.append(et)
+                    if et == 10 and len(ed) > 2:
+                        groups = [g for g in ((ed[k] << 8) | ed[k + 1] for k in range(2, len(ed) - 1, 2)) if not _is_grease(g)]
+                    elif et == 11 and len(ed) > 1:
+                        pfmts = list(ed[1:])
                     if et == 0 and len(ed) > 5:
                         tls["sni"] = ed[5:5 + ((ed[3] << 8) | ed[4])].decode("ascii", "replace")
                     elif et == 16 and len(ed) > 2:
@@ -249,6 +260,10 @@ def _tls_handshake(rec, tls):
                         if vs:
                             tls["chver"] = TLS_VERSIONS.get(max(vs), f"0x{max(vs):04x}")
                     j += 4 + elen
+                tls["ext_ids"] = ext_ids
+                tls["ja3"] = hashlib.md5(",".join((str(tls["_ver"]), "-".join(map(str, tls["cipher_list"])),
+                                                   "-".join(map(str, ext_ids)), "-".join(map(str, groups)),
+                                                   "-".join(map(str, pfmts)))).encode()).hexdigest()
         elif ht == 2 and len(body) > 38:                                 # ServerHello
             ver = (body[0] << 8) | body[1]
             i = 34

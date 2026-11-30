@@ -4,13 +4,16 @@
 AUTO-GENERATO da split_project.py a partire da prompt_anonymizer.py: NON modificare qui.
 Modifica il file unico e rigenera con:  python split_project.py"""
 
+import ipaddress
 import os
 import re
 import time
 from collections import Counter
-from .pcap_analyzer import _TEXT_SECRETS, is_safe_host, is_special_ip, is_special_mac
+from .faker import key_category
+from .pcap_analyzer import is_safe_host, is_special_ip, is_special_mac
 from .pcap_dissect import IP_PROTOS, PORT_NAMES, printable_ratio, tcp_flags_text
-from .pcap_protocols import DNS_RCODES, DNS_TYPES, arpa_to_ip, icmp_name
+from .pcap_protocols import DNS_RCODES, DNS_TYPES, TLS_CIPHERS, arpa_to_ip, icmp_name
+from .pcap_tshark import _INFO_SECRET
 
 # ---- report testuale con valori sensibili tipizzati ---------------------------------------------------------------
 _CAT_FLAG = {"ip": "ip", "ipv6": "ip", "mac": "mac", "host": "hosts", "user": "users", "secret": "auth",
@@ -74,15 +77,22 @@ class Rep:
         return self
 
     def marks(self, text, values, cat="host"):
-        """Scrive text e marca ogni occorrenza dei valori indicati (es. nomi trovati da tshark)."""
+        """Scrive text e marca ogni occorrenza dei valori indicati (es. nomi trovati da tshark).
+        values: lista (categoria cat) oppure dict {categoria: [valori]}."""
         lo = self.n
         self.t(text)
         low = text.lower()
-        for val in {x for x in values if x and len(x) >= 3 and self.cfg.get(_CAT_FLAG.get(cat, ""))}:
-            i = low.find(val.lower())
-            while i != -1:
-                self.spans.append((lo + i, lo + i + len(val), cat))
-                i = low.find(val.lower(), i + len(val))
+        groups = values if isinstance(values, dict) else {cat: values}
+        for c, vals in groups.items():
+            for val in sorted({x for x in vals if x and len(x) >= 3 and self.cfg.get(_CAT_FLAG.get(c, ""))}, key=len,
+                              reverse=True):
+                i = low.find(val.lower())
+                while i != -1:
+                    self.spans.append((lo + i, lo + i + len(val), c))
+                    i = low.find(val.lower(), i + len(val))
+        if self.cfg.get("auth"):
+            for m in _INFO_SECRET.finditer(text):
+                self.spans.append((lo + m.start(1), lo + m.end(1), "secret"))
         for rx, cat2, flag in ((_KV_SECRET, "secret", "auth"), (_KV_USER, "user", "users")):
             if self.cfg.get(flag):
                 for m in rx.finditer(text):
@@ -91,6 +101,26 @@ class Rep:
 
     def text(self):
         return "".join(self.parts)
+
+
+_RX_MAC = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
+
+
+def _addr(rep, a):
+    """Indirizzo come lo mostra tshark (IP, MAC o nome): marcato con la categoria giusta."""
+    a = a.strip()
+    if not a:
+        return rep
+    if _RX_MAC.match(a):
+        return rep.v("mac", a)
+    try:
+        ipaddress.ip_address(a)
+        return rep.v("ip", a)
+    except ValueError:
+        pass
+    if re.fullmatch(r"[\w.-]+", a) and not re.fullmatch(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})*", a):
+        return rep.v("host", a) if "." in a or "-" in a else rep.t(a)
+    return rep.t(a)
 
 
 def _hb(n):
@@ -117,6 +147,172 @@ def emit_url(rep, url):
     return emit_uri(rep, m.group(4) or "")
 
 
+# parole "di protocollo" che si possono lasciare leggibili nelle anteprime di contenuti non riconosciuti
+KEEP_WORDS = frozenset("""user database application_name client_encoding datestyle timezone extra_float_digits psql
+mysql_native_password caching_sha2_password sha256_password mysql_clear_password ntlmssp smb mqtt http https ssh ftp
+select insert update delete from where join order group values into set create drop alter table limit and or not null
+like count begin commit rollback ok error get post put head options auth ping pong subscribe publish connect
+login password username realm krbtgt utf8 utf8mb4 latin1 text json xml html""".split())
+
+
+_RX_CLASSES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"\d"), re.compile(r"[^\w\s]"))
+
+
+def looks_secret(tok):
+    """Sembra una password/token? (lunghezza e varieta' di caratteri)"""
+    if len(tok) < 6:
+        return False
+    k = sum(1 for rx in _RX_CLASSES if rx.search(tok))
+    return k >= 3 or (k == 2 and len(tok) >= 12 and re.search(r"\d", tok) is not None)
+
+
+_RX_SQLISH = re.compile(r"(?i)\b(?:select|insert|update|delete)\b.*\b(?:from|into|set|where)\b")
+
+
+_RX_VERSION = re.compile(r"^v?\d+(?:\.\d+)+[-\w.+~]*$")
+
+
+def _unknown_token(rep, tok):
+    core = tok.strip(",;:()[]\"'")
+    i = tok.find(core) if core else 0
+    rep.t(tok[:i])
+    low = core.lower()
+    if not core:
+        pass
+    elif low in KEEP_WORDS or len(core) <= 2 or core.isdigit() or _RX_VERSION.match(core):
+        rep.t(core)
+    elif len(core) > 1 and core[0].isalpha() and core[1:].lower() in KEEP_WORDS:
+        rep.t(core)                                         # byte di tipo + parola chiave (es. 'QSELECT')
+    elif looks_secret(core):
+        rep.v("secret", core)
+    else:
+        rep.v("code", core)
+    rep.t(tok[i + len(core):])
+
+
+def emit_unknown_text(rep, text):
+    """Testo ricavato da un contenuto non riconosciuto (spesso binario con stringhe): i pezzi non noti vengono nascosti,
+    quelli 'di protocollo' restano leggibili. I separatori non stampabili dividono i token."""
+    text = re.sub(r"[\x00-\x1f\x7f-\xff]+", " | ", text)
+    if _RX_SQLISH.search(text):                               # query SQL: struttura leggibile, valori nascosti dal motore
+        m = _RX_SQLISH.search(text)
+        st = max(0, m.start() - 1) if text[max(0, m.start() - 1):m.start()].isalpha() else m.start()
+        rep.t(text[:st])
+        return emit_text(rep, text[st:])
+    pos = 0
+    for m in re.finditer(r"[^\s|,;]+", text):
+        rep.t(text[pos:m.start()])
+        tok = m.group()
+        if "=" in tok and re.match(r"^[A-Za-z]{1,12}=", tok.lstrip("+#")):
+            k, _, v = tok.partition("=")
+            rep.t(k + "=")
+            _unknown_token(rep, v)
+        else:
+            _unknown_token(rep, tok)
+        pos = m.end()
+    rep.t(text[pos:])
+    return rep
+
+
+_RX_HELO = re.compile(r"^((?:EHLO|HELO)\s+)(\S+)", re.I)
+
+
+_RX_IMAP_LOGIN = re.compile(r'^((?:(?=[A-Za-z]*\d)[A-Za-z][A-Za-z0-9]*|\.)\s+LOGIN\s+)"?([^"\s]+)"?(\s+)"?((?:[^"\\]|\\.)*?)"?\s*$', re.I)
+
+
+_RX_SYSLOG_HOST = re.compile(r"^(<\d+>)?((?:[A-Z][a-z]{2}\s+\d+\s+[\d:]{8}|\d{4}-\d\d-\d\dT[\d:.+Z-]+)\s+)(\S+)")
+
+
+_RX_AUTHLOG = re.compile(r"(?i)(?:\b(?:for|invalid user|user|by)\s+(?:invalid user\s+)?)(?!from\b|root\b|unknown\b)([\w][\w.@\\-]{2,})(?=\s+(?:from|port|\(|ssh)|\s*$|\s*[;,])")
+
+
+_RX_PROMPT_USER = re.compile(r"(?i)(?:login|username|user name|utente)\s*:\s*$")
+
+
+_RX_PROMPT_PASS = re.compile(r"(?i)password\s*:\s*$")
+
+
+_RX_SIP_URI = re.compile(r"(sips?:)([^@;>\s]+)@")
+
+
+def emit_proto_line(rep, kind, ln, state, fid):
+    """Una riga di un protocollo testuale (SMTP, POP3, IMAP, FTP, Telnet, Syslog, SIP...): marca nomi, utenti e segreti."""
+    pr = state.get(fid)
+    state[fid] = None
+    if kind == "Telnet" and pr and ln.strip():
+        return rep.v("user" if pr == "user" else "secret", ln.strip())
+    if kind == "Telnet" or _RX_PROMPT_USER.search(ln) or _RX_PROMPT_PASS.search(ln):
+        if _RX_PROMPT_PASS.search(ln):
+            state[fid] = "secret"
+        elif _RX_PROMPT_USER.search(ln):
+            state[fid] = "user"
+    m = _RX_HELO.match(ln)
+    if m:
+        return rep.t(m.group(1)).v("host", m.group(2)).t(ln[m.end(2):])
+    m = _RX_IMAP_LOGIN.match(ln)
+    if m:
+        return rep.t(m.group(1)).v("user", m.group(2)).t(m.group(3)).v("secret", m.group(4))
+    if kind == "Syslog":
+        m = _RX_SYSLOG_HOST.match(ln)
+        if m:
+            rep.t(ln[:m.start(3)]).v("host", m.group(3))
+            ln = ln[m.end(3):]
+        pos = 0
+        for m in _RX_AUTHLOG.finditer(ln):
+            rep.t(ln[pos:m.start(1)]).v("user", m.group(1))
+            pos = m.end(1)
+        return emit_text(rep, ln[pos:])
+    if kind in ("SIP", "SSDP"):
+        pos = 0
+        for m in _RX_SIP_URI.finditer(ln):
+            rep.t(ln[pos:m.start(2)]).v("user", m.group(2))
+            pos = m.end(2)
+        ln = ln[pos:]
+        h = re.match(r"(?i)^(server|user-agent|nt|st|usn)\s*:", ln)
+        if h:
+            return rep.t(ln[:h.end()]).keep(ln[h.end():])
+        pos = 0
+        for m in re.finditer(r"SIP/\d\.\d(?:/\w+)?", ln):
+            emit_text(rep, ln[pos:m.start()])
+            rep.keep(m.group())
+            pos = m.end()
+        return emit_text(rep, ln[pos:])
+    for rx, g in _TEXT_SECRETS:
+        m = rx.match(ln)
+        if m:
+            return rep.t(ln[:m.start(2)]).v(g[1], m.group(2)).t(ln[m.end(2):])
+    return emit_text(rep, ln)
+
+
+_TEXT_SECRETS = (
+    (re.compile(r"^(USER|user)\s+(\S.*)$"), (None, "user")),
+    (re.compile(r"^(PASS|pass)\s+(\S.*)$"), (None, "secret")),
+    (re.compile(r"^(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2)\s+)(\S.*)$", re.I), (None, "secret")),
+    (re.compile(r"^((?:(?=[A-Za-z]*\d)[A-Za-z][A-Za-z0-9]*|\.)\s+LOGIN\s+)(\S+)(\s+\S.*)?$", re.I), (None, "user")),
+)
+
+
+# ---- analisi: flussi ed eventi ----------------------------------------------------------------------------
+_BENIGN_QKEYS = {"lang", "locale", "page", "p", "limit", "offset", "sort", "order", "format", "type", "view", "tab",
+                 "next", "redirect", "return", "returnurl", "callback", "debug", "v", "version", "size", "q_type",
+                 "theme", "remember", "mode", "action", "step", "per_page", "pagesize", "fields", "include"}
+
+
+def _query_value_sensitive(k, val):
+    """Il valore di un parametro URL va nascosto? Si' se la chiave lo suggerisce o se sembra un identificativo/token;
+    parametri tecnici (lang=it, page=2, next=/home) restano leggibili: servono a capire la richiesta."""
+    kl = k.lower()
+    if kl in _BENIGN_QKEYS and len(val) < 40 and not re.search(r"@|\d{6,}", val):
+        return False
+    if key_category(k) or _SECRET_HDR.search(k):
+        return True
+    if re.fullmatch(r"\d{1,4}|true|false|yes|no|on|off|asc|desc|json|xml|html|csv|[a-z]{2}(?:[-_][A-Za-z]{2})?", val):
+        return False
+    if re.fullmatch(r"/[A-Za-z0-9_/-]{0,30}", val):                 # percorso interno semplice (/home, /dashboard)
+        return False
+    return True                                                       # nel dubbio si nasconde (nomi, id, token...)
+
+
 def emit_uri(rep, uri):
     path, q, query = uri.partition("?")
     for i, seg in enumerate(path.split("/")):
@@ -134,7 +330,10 @@ def emit_uri(rep, uri):
             k, eq, val = kv.partition("=")
             rep.t(k + eq)
             if val:
-                rep.v("code", val)
+                if _query_value_sensitive(k, val):
+                    rep.v("code", val)
+                else:
+                    rep.keep(val)
     return rep
 
 
@@ -157,7 +356,7 @@ def emit_text(rep, text, form=False):
             spans.append((m.start(2), m.end(2), cat))
     if form:
         for m in re.finditer(r"([^&=\s]+)=([^&\s]*)", text):
-            if m.group(2):
+            if m.group(2) and _query_value_sensitive(m.group(1), m.group(2)):
                 spans.append((m.start(2), m.end(2), "code"))
     spans.sort()
     pos = 0
@@ -183,7 +382,7 @@ def _link_names(links):
     return ", ".join(names.get(k, f"link{k}") for k in links)
 
 
-COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "dns": "Richieste DNS",
+COV_LABELS = {"packets": "Pacchetti elencati uno a uno", "flows": "Flussi", "flowgroups": "Flussi riassunti per servizio", "dns": "Richieste DNS",
               "http": "Messaggi HTTP", "tls": "Flussi TLS", "other": "Altri dati applicativi",
               "preview": "Payload non riconosciuti", "hosts": "Host nell'inventario"}
 
@@ -195,7 +394,7 @@ def _cov(cfg, key, shown, total):
         lst.append((key, min(shown, total), total))
 
 
-COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "dns": "DNS queries",
+COV_LABELS_EN = {"packets": "packets listed one by one", "flows": "flows", "flowgroups": "flows summarized by service", "dns": "DNS queries",
                  "http": "HTTP messages", "tls": "TLS flows", "other": "other application data",
                  "preview": "unrecognized payloads", "hosts": "hosts in the inventory"}
 
@@ -226,7 +425,165 @@ def _cap_note(rep, shown, total, what, key=None):
         rep.t(f"… {total - shown} more {what} not shown (increase the detail level to see more)\n")
 
 
-def render_report(an, cfg, path, ts=None):
+# ---- Zeek nel report ----------------------------------------------------------------------------------------------
+# campi mostrati per i log piu' utili: (campo, tipo). Tipi: ip/host/user/secret/mac/code = da anonimizzare;
+# k = testo strutturale da non toccare; addr = IP/MAC/nome riconosciuto da solo; "" = testo libero (lo analizza il motore)
+ZEEK_SPECS = {
+    "conn": (("id.orig_h", "ip"), ("id.orig_p", "k"), ("id.resp_h", "ip"), ("id.resp_p", "k"), ("proto", "k"),
+             ("service", "k"), ("duration", "k"), ("orig_bytes", "k"), ("resp_bytes", "k"), ("conn_state", "k"),
+             ("history", "k")),
+    "dns": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("proto", "k"), ("query", "host"), ("qtype_name", "k"),
+            ("rcode_name", "k"), ("answers", "addr")),
+    "http": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("method", "k"), ("host", "host"), ("uri", ""),
+             ("status_code", "k"), ("resp_mime_types", "k"), ("username", "user"), ("password", "secret"),
+             ("referrer", ""), ("user_agent", "ua")),
+    "ssl": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("version", "k"), ("cipher", "k"), ("server_name", "host"),
+            ("next_protocol", "k"), ("established", "k"), ("ja3", "k"), ("ja3s", "k"), ("subject", ""), ("issuer", "")),
+    "x509": (("certificate.subject", ""), ("certificate.issuer", ""), ("san.dns", "host"), ("san.ip", "ip"),
+             ("certificate.not_valid_before", "k"), ("certificate.not_valid_after", "k"), ("certificate.key_type", "k"),
+             ("certificate.key_length", "k")),
+    "ssh": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("auth_success", "k"), ("auth_attempts", "k"),
+            ("client", "k"), ("server", "k"), ("direction", "k")),
+    "ftp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("user", "user"), ("password", "secret"), ("command", "k"),
+            ("arg", "code"), ("reply_code", "k"), ("reply_msg", "")),
+    "smtp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("helo", "host"), ("mailfrom", "user"), ("rcptto", "user"),
+             ("subject", ""), ("user_agent", "ua"), ("path", "addr")),
+    "ntlm": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("username", "user"), ("hostname", "host"),
+             ("domainname", "host"), ("success", "k")),
+    "kerberos": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("request_type", "k"), ("client", "user"),
+                 ("service", "host"), ("success", "k"), ("error_msg", "")),
+    "dhcp": (("mac", "mac"), ("assigned_addr", "ip"), ("client_addr", "ip"), ("server_addr", "ip"),
+             ("host_name", "host"), ("domain", "host"), ("msg_types", "k"), ("lease_time", "k")),
+    "smb_files": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("action", "k"), ("path", "host"), ("name", "code"),
+                  ("size", "k")),
+    "smb_mapping": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("path", "host"), ("service", "k")),
+    "files": (("source", "k"), ("mime_type", "k"), ("filename", "code"), ("total_bytes", "k"), ("md5", "k"),
+              ("sha1", "k"), ("tx_hosts", "ip"), ("rx_hosts", "ip")),
+    "notice": (("note", "k"), ("msg", ""), ("sub", ""), ("src", "ip"), ("dst", "ip"), ("p", "k"), ("actions", "k")),
+    "weird": (("name", "k"), ("addl", ""), ("notice", "k"), ("id.orig_h", "ip"), ("id.resp_h", "ip")),
+    "software": (("host", "ip"), ("software_type", "k"), ("name", "k"), ("version.major", "k"), ("version.minor", "k")),
+    "rdp": (("id.orig_h", "ip"), ("id.resp_h", "ip"), ("cookie", "user"), ("result", "k"), ("security_protocol", "k")),
+    "reporter": (("level", "k"), ("message", ""), ("location", "")),
+}
+
+
+ZEEK_ORDER = ("notice", "weird", "conn", "dns", "http", "ssl", "x509", "ssh", "ftp", "smtp", "ntlm", "kerberos", "dhcp",
+              "smb_mapping", "smb_files", "rdp", "files", "software", "reporter")
+
+
+ZEEK_STATES = ("conn_state: SF=normal, S0=no reply, REJ=rejected, RSTO/RSTR=reset, S1-S3=half-open/closing, "
+               "OTH=midstream; history letters: S=SYN, H=SYN-ACK, A=ACK, D=data, F=FIN, R=RST (capital=originator)")
+
+
+def _zeek_kind(key, val):
+    k = key.lower()
+    if k.endswith("_h") or k in ("src", "dst") or k.endswith(".ip") or k.endswith("_addr"):
+        return "ip"
+    if "pass" in k:
+        return "secret"
+    if "user" in k and "agent" not in k:
+        return "user"
+    if k in ("host", "hostname", "host_name", "domain", "query", "server_name", "domainname") or k.endswith(".dns"):
+        return "host"
+    if "mac" in k:
+        return "mac"
+    if "filename" in k or k in ("arg", "path"):
+        return "code"
+    if isinstance(val, (bool, int, float)):
+        return "k"
+    return ""
+
+
+def _zput(r, kind, val):
+    if isinstance(val, (list, tuple)):
+        for i, x in enumerate(val[:20]):
+            if i:
+                r.t(",")
+            _zput(r, kind, x)
+        return
+    if isinstance(val, bool):
+        r.keep("true" if val else "false")
+        return
+    if isinstance(val, float):
+        val = f"{val:.3f}".rstrip("0").rstrip(".")
+    s = str(val)
+    if kind == "k":
+        r.keep(s)
+    elif kind == "addr":
+        _addr(r, s)
+    elif kind in ("ip", "host", "user", "secret", "mac", "code"):
+        r.v(kind, s)
+    else:
+        r.t(_short(s, 200))
+
+
+def _zrow(r, name, d, t0, cfg):
+    ts = d.get("ts")
+    r.t(f"@{ts - t0:.3f}s " if isinstance(ts, (int, float)) and t0 is not None else "")
+    spec = ZEEK_SPECS.get(name)
+    if spec is None:
+        spec = tuple((k, _zeek_kind(k, v)) for k, v in d.items() if k not in ("ts", "uid", "fuid", "uids"))[:16]
+    first = True
+    for key, kind in spec:
+        val = d.get(key)
+        if val in (None, "", [], "-", "(empty)"):
+            continue
+        if kind == "ua":
+            if not cfg.get("show_ua"):
+                continue
+            kind = ""
+        if not first:
+            r.t(" ")
+        first = False
+        r.t({"id.orig_h": "src", "id.resp_h": "dst", "id.orig_p": "sport", "id.resp_p": "dport"}.get(key, key) + "=")
+        _zput(r, kind, val)
+    r.nl()
+
+
+def zeek_sections(zk, cfg):
+    """Sezioni del report con quanto trovato da Zeek (log JSON)."""
+    if not zk or not zk.get("logs"):
+        return []
+    logs, t0 = zk["logs"], zk.get("t0")
+    out = []
+    r = Rep(cfg)
+    counts = " · ".join(f"{k} {v['n']:,}" for k, v in sorted(logs.items(), key=lambda kv: -kv[1]["n"])[:14])
+    r.t(f"\n== ZEEK ({zk.get('kind', 'Zeek')}; log: {counts}) ==\n")
+    r.t("Zeek reads the capture with its own protocol analyzers: connection summaries, DNS, HTTP, TLS, files, "
+        "plus its own notices and 'weird' events. Times = seconds since the first Zeek record.\n")
+    out.append(r)
+    names = [n for n in ZEEK_ORDER if n in logs] + sorted(n for n in logs if n not in ZEEK_ORDER)
+    for name in names:
+        ent = logs[name]
+        r = Rep(cfg)
+        shown, n = len(ent["rows"]), ent["n"]
+        if name == "conn":
+            r.t(f"\n-- {name}.log ({n:,} connections; {ent.get('first', shown)} first + heaviest + not-normally-closed, "
+                f"{shown} shown) --\n")
+            r.t("services: " + ", ".join(f"{k} {v:,}" for k, v in ent["services"].most_common(15)) + "\n")
+            r.t("states: " + ", ".join(f"{k} {v:,}" for k, v in ent["states"].most_common(15)) + "\n")
+            r.keep(ZEEK_STATES).nl()
+        else:
+            r.t(f"\n-- {name}.log ({n:,} records, {shown} shown) --\n")
+        if name == "dns" and ent.get("rcodes"):
+            r.t("rcodes: " + ", ".join(f"{k} {v:,}" for k, v in ent["rcodes"].most_common(8)) + "\n")
+            if ent.get("top_queries"):
+                r.t("most queried: ")
+                for i, (q, c) in enumerate(ent["top_queries"]):
+                    r.t(", " if i else "")
+                    r.v("host", q).t(f" x{c:,}")
+                r.nl()
+        for d in ent["rows"]:
+            _zrow(r, name, d, t0, cfg)
+        out.append(r)
+    if zk.get("err"):
+        r = Rep(cfg)
+        r.t("\n-- zeek messages --\n" + _short(zk["err"], 300) + "\n")
+        out.append(r)
+    return out
+
+
+def render_report(an, cfg, path, ts=None, zk=None):
     """Elenco di Rep (una per sezione). ts: risultati di tshark (opzionale)."""
     cap = an.cap
     secs = []
@@ -295,6 +652,66 @@ def render_report(an, cfg, path, ts=None):
             if f.retr:
                 r.t(f" retransmissions={f.retr}")
             r.nl()
+        secs.append(r)
+
+    # ---- tutti i flussi, riassunti per servizio e per iniziatore (quando l'elenco uno a uno e' parziale)
+    if an.flow_list and len(an.flow_list) > cap["flows"]:
+        def _state(f):
+            return ("reset" if f.rst else "closed" if f.syn and f.synack and f.fin else
+                    "established" if f.syn and f.synack else "syn-no-reply" if f.syn else "midstream")
+        groups, inits = {}, {}
+        for f in an.flow_list:
+            g = groups.get((f.proto, f.b, f.pb))
+            if g is None:
+                g = groups[(f.proto, f.b, f.pb)] = [0, 0, 0, set(), Counter()]
+            g[0] += 1
+            g[1] += f.pk[0] + f.pk[1]
+            g[2] += f.by[0] + f.by[1]
+            g[3].add(f.a)
+            g[4][_state(f) if f.proto == "TCP" else "-"] += 1
+            i = inits.get(f.a)
+            if i is None:
+                i = inits[f.a] = [0, set(), set()]
+            i[0] += 1
+            i[1].add(f.b)
+            i[2].add((f.proto, f.pb))
+        lim = max(50, cap["flows"] // 4)
+        big = sorted(((k, g) for k, g in groups.items() if g[0] >= 3), key=lambda kv: (-kv[1][0], -kv[1][2]))
+        top = big[:lim]
+        rest = [g for k, g in groups.items() if g[0] < 3]
+        rest_n = sum(g[0] for g in rest) + sum(g[0] for _k, g in big[lim:])
+        _cov(cfg, "flowgroups", len(an.flow_list), len(an.flow_list))
+        r = Rep(cfg)
+        r.t(f"\n== FLOW SUMMARY BY SERVICE (covers ALL {len(an.flow_list):,} flows; {len(groups):,} responder/port "
+            f"groups) ==\n")
+        r.t("proto responder:port(name) | flows from N distinct initiators | pkts bytes | TCP states "
+            "(groups with 3+ flows)\n")
+        for (proto, ip, port), g in top:
+            r.t(f"{proto} ").ep(ip, port or None)
+            nm = PORT_NAMES.get(port)
+            r.t((f"({nm})" if nm else "") + f" | {g[0]:,} flows from {len(g[3]):,} | {g[1]:,} pkts {_hb(g[2])} | ")
+            r.t(", ".join(f"{k} {v:,}" for k, v in g[4].most_common(5)))
+            r.nl()
+        if rest_n:
+            r.t(f"(all other groups: {rest_n:,} flows, each responder/port seen in fewer than 3 flows"
+                f"{' or beyond the listed top' if len(big) > lim else ''})\n")
+        ports = {}
+        for (proto, ip, port), g in groups.items():
+            e = ports.setdefault((proto, port), [0, 0, set(), Counter()])
+            e[0] += g[0]
+            e[1] += 1
+            if len(e[2]) < 100000:
+                e[2].add(ip)
+            e[3].update(g[4])
+        r.t("\n-- by service port (flows, distinct responders; many responders on one port = sweep) --\n")
+        for (proto, port), e in sorted(ports.items(), key=lambda kv: -kv[1][0])[:40]:
+            nm = PORT_NAMES.get(port)
+            r.t(f"{proto}/{port}{'(' + nm + ')' if nm else ''} | {e[0]:,} flows | {len(e[2]):,} responders | " +
+                ", ".join(f"{k} {v:,}" for k, v in e[3].most_common(4)) + "\n")
+        top_i = sorted(inits.items(), key=lambda kv: -kv[1][0])[:max(20, cap["talkers"])]
+        r.t(f"\n-- busiest initiators (flows, distinct responders, distinct services; scanners show many of both) --\n")
+        for ip, (n, bs, ps) in top_i:
+            r.v("ip", ip).t(f" | {n:,} flows | {len(bs):,} responders | {len(ps):,} services\n")
         secs.append(r)
 
     # ---- inventario degli host (solo livelli dettagliati)
@@ -414,6 +831,17 @@ def render_report(an, cfg, path, ts=None):
                             r.v("secret", val)
                         else:
                             r.t(val)
+                elif kl == "user-agent":
+                    r.keep(_short(v, 200))
+                elif kl in ("www-authenticate", "proxy-authenticate"):
+                    sch, _, rest = v.partition(" ")
+                    r.keep(sch + " ")
+                    for j, part in enumerate(re.split(r'(\brealm\s*=\s*"[^"]*")', rest)):
+                        m = re.match(r'(\brealm\s*=\s*")([^"]*)(")', part)
+                        if m:
+                            r.keep(m.group(1)).v("host", m.group(2)).keep(m.group(3))
+                        else:
+                            r.keep(part)
                 elif _SECRET_HDR.search(k):
                     r.v("secret", v)
                 elif kl in _PROTECT_HDR:
@@ -451,6 +879,12 @@ def render_report(an, cfg, path, ts=None):
                 r.t(" alpn=" + ",".join(t["alpn"]))
             if t.get("ciphers"):
                 r.t(f" ciphers_offered={t['ciphers']}")
+                if t.get("cipher_list") and cfg["detail"] != "compact":
+                    nm = [TLS_CIPHERS.get(c, f"0x{c:04x}") for c in t["cipher_list"]]
+                    lim = 64 if cfg["detail"] == "max" else 8 if cfg["detail"] == "normal" else 24
+                    r.t(" [").keep(", ".join(nm[:lim]) + (f", +{len(nm) - lim} more" if len(nm) > lim else "")).t("]")
+            if t.get("ja3") and cfg["detail"] in ("full", "max"):
+                r.t(" ja3=").keep(t["ja3"])
             if t.get("cipher"):
                 r.t(" cipher=").keep(t["cipher"])
             if t.get("cn"):
@@ -515,6 +949,7 @@ def render_report(an, cfg, path, ts=None):
     if an.other:
         ev = an.other[:cap["other"]]
         r.t(f"\n== OTHER APPLICATION DATA ({len(ev)} of {an.n_other}) ==\n")
+        prompt_state = {}
         for rel, fid, d, kind, data in ev:
             r.t(f"X {_ts(rel)} F{fid} {'>' if d == 0 else '<'} {kind}: ")
             if kind == "SNMP":
@@ -522,18 +957,14 @@ def render_report(an, cfg, path, ts=None):
             elif kind == "NBNS":
                 r.t("name=").v("user", data[0]).t(f" <{data[1]:02x}>")
             else:
-                lines = [ln for ln in data.replace("\r", "").split("\n") if ln.strip()][:4]
+                lines = [ln for ln in data.replace("\r", "").split("\n") if ln.strip()][:12 if kind in ("SIP", "SSDP") else 4]
                 for i, ln in enumerate(lines):
                     ln = ln[:200]
                     r.t(" ⏎ " if i else "")
-                    for rx, _g in _TEXT_SECRETS:
-                        m = rx.match(ln)
-                        if m:
-                            cat = _g[1]
-                            r.t(ln[:m.start(2)]).v(cat, m.group(2)).t(ln[m.end(2):])
-                            break
+                    if kind == "text" and re.search(r"[\x00-\x08\x0e-\x1f\x7f-\xff]", ln):
+                        emit_unknown_text(r, ln)                  # testo misto a byte binari: tratta ogni pezzo
                     else:
-                        emit_text(r, ln)
+                        emit_proto_line(r, kind, ln, prompt_state, fid)
             r.nl()
         _cap_note(r, len(ev), an.n_other, "events", "other")
     if len(r.parts) > n0:
@@ -550,7 +981,7 @@ def render_report(an, cfg, path, ts=None):
                 r.t(" (likely encrypted/compressed)")
             if cfg.get("unknown") == "ascii" and runs:
                 r.t(" text=\"")
-                emit_text(r, _short(" | ".join(runs), 160))
+                emit_unknown_text(r, _short(" | ".join(runs), 160))
                 r.t("\"")
             if cfg.get("hex"):
                 r.t(" hex=" + hx)
@@ -568,6 +999,9 @@ def render_report(an, cfg, path, ts=None):
             if k == "possible port scan" and ex:
                 for a, b, np in ex[:5]:
                     r.t(" ").v("ip", a).t(" -> ").v("ip", b).t(f" ({np} ports)")
+            elif k == "possible host sweep" and ex:
+                for a, port, nh in ex[:5]:
+                    r.t(" ").v("ip", a).t(f" -> {nh} hosts on port {port}")
             elif ex and k.startswith("DNS"):
                 r.t(" e.g. ").v("host", ex)
             elif ex and k.startswith("ARP"):
@@ -587,7 +1021,16 @@ def render_report(an, cfg, path, ts=None):
         r.t(f"\n== PACKETS (tshark: first packets, first 3 of each protocol, anomalies; {len(lines)} of "
             f"{ts.get('seen', len(lines))}) ==\n")
         for no, t, proto, s, d, ln, info, names in lines:
-            r.t(f"P{no} @{t}s {proto} {s} > {d} len={ln} | ")
+            r.t(f"P{no} @{t}s {proto} ")
+            _addr(r, s)
+            r.t(" > ")
+            _addr(r, d)
+            r.t(f" len={ln} | ")
+            mm = re.match(r"^((?:Server|Client): (?:Protocol|Encrypted packet|Key Exchange Init|New Keys|Diffie-Hellman[\w ]*?|"
+                          r"Elliptic Curve[\w ]*?))(?= \(|$)", info)
+            if mm:
+                r.keep(mm.group(1))
+                info = info[mm.end():]
             r.marks(_short(info, 300), names)
             r.nl()
         secs.append(r)
@@ -602,9 +1045,9 @@ def render_report(an, cfg, path, ts=None):
             elif pk.get("smac") or pk.get("dmac"):
                 r.v("mac", pk.get("smac", "?")).t(" > ").v("mac", pk.get("dmac", "?"))
             if pk.get("flags") is not None:
-                r.t(f" [{tcp_flags_text(pk['flags'])}] seq={pk.get('seq')}")
+                r.t(f" [{tcp_flags_text(pk['flags'])}] ").keep(f"seq={pk.get('seq')}")
                 if cfg["detail"] in ("full", "max"):
-                    r.t(f" ack={pk.get('ack')} win={pk.get('win')}")
+                    r.t(" ").keep(f"ack={pk.get('ack')} win={pk.get('win')}")
             if cfg["detail"] in ("full", "max") and pk.get("ttl") is not None:
                 r.t(f" ttl={pk['ttl']}")
             if cfg["detail"] == "max" and pk.get("payload"):
@@ -621,6 +1064,7 @@ def render_report(an, cfg, path, ts=None):
                 r = Rep(cfg)
                 r.t(f"\n== {title} ==\n" + "\n".join(txt.splitlines()[:cap["tshark"]]) + "\n")
                 secs.append(r)
+    secs.extend(zeek_sections(zk, cfg))
     # ---- copertura (inserita dopo il riepilogo): dice all'AI (e a te) quanto della cattura e' nel report
     cov = list(cfg["_cov"])
     r = Rep(cfg)

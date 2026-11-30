@@ -145,6 +145,9 @@ RE_TITLE = re.compile(
 _CAP = r"[A-ZÀ-Ý](?:['’]?[A-Za-zÀ-ÿ])+"
 
 
+RE_JOINED_NAME = re.compile(r"(?<![A-Za-z])([A-Za-z]{3,})([_.\-])(?=([A-Za-z]{3,})(?![A-Za-z]))")
+
+
 RE_CAPSEQ = re.compile(r"(?<![\w@./\-])" + _CAP + r"(?:[ \t]+" + _CAP + r"){0,3}(?![\w@])")
 
 

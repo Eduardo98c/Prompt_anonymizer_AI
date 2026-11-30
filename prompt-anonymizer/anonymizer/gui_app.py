@@ -19,12 +19,13 @@ from .engine import Anonymizer
 from .patterns import DEFAULT_NUM, NUM_DECIMALS, NUM_MODES
 from .pcap_defs import PCAP_DEFAULTS
 from .session import SessionError, session_dumps, session_is_encrypted, session_loads
+from .session_store import session_autosave
 from .terms import format_terms, merge_lines, parse_table, read_text_guess
 from .textio import Cancelled, ChangeIndex, FileLines, LARGE_TEXT, MAP_VIEW_MAX, PREVIEW_CHARS, TextLines, open_text_source, text_blocks
 if tk is not None:
     from .gui_batch import BatchWindow
     from .gui_dialogs import ImportListDialog, VerifyDialog
-    from .gui_pcap import PcapWindow
+    from .gui_pcap import PcapWindow, RestoreWindow, SessionsWindow
     from .gui_review import ReviewWindow
     from .gui_theme import apply_theme, gradient_strip
 
@@ -45,6 +46,12 @@ if tk is not None:
             self.persist = tk.BooleanVar(value=True)
             self.restore_numbers = tk.BooleanVar(value=True)
             self.verify_on = tk.BooleanVar(value=True)
+            self.sess_auto = tk.BooleanVar(value=True)       # salva la sessione al termine di PCAP/cartelle
+            self.sess_encrypt = tk.BooleanVar(value=False)
+            self.session_pw = None                           # password in memoria (mai su disco)
+            self.last_session = ""
+            self.sessions_win = None
+            self.restore_win = None
             self.num_decimals = tk.StringVar(value=dict(NUM_DECIMALS)[DEFAULT_NUM["decimals"]])
             self.num_mode = tk.StringVar(value=dict(NUM_MODES)[DEFAULT_NUM["mode"]])
             self.num_scale = tk.IntVar(value=DEFAULT_NUM["scale_pct"])
@@ -238,7 +245,8 @@ if tk is not None:
             b2b.pack(fill="x", pady=(4, 0))
             ttk.Button(b2b, text="💾 Salva sessione…", command=self.save_session).pack(side="left")
             ttk.Button(b2b, text="📂 Carica sessione…", command=self.load_session).pack(side="left", padx=6)
-            ttk.Label(b2b, text="per ripristinare le risposte anche dopo aver chiuso il programma",
+            ttk.Button(b2b, text="🗂 Gestisci sessioni…", command=self.open_sessions).pack(side="left")
+            ttk.Label(b2b, text="  per ripristinare le risposte anche dopo aver chiuso il programma",
                       style="Muted.TLabel").pack(side="left")
 
             t3 = ttk.Frame(nb, padding=4)
@@ -252,6 +260,7 @@ if tk is not None:
             ttk.Button(rb, text="Copia", command=self.copy_restored).pack(side="left", padx=6)
             ttk.Checkbutton(rb, text="Ripristina anche i numeri",
                             variable=self.restore_numbers).pack(side="left", padx=10)
+            ttk.Button(rb, text="File / cartella / altra sessione…", command=self.open_restore).pack(side="left")
             ttk.Label(t3, text="Risposta con i dati originali:").pack(anchor="w")
             self.restored = self._text(t3, height=10)
             self.restored.pack(fill="both", expand=True)
@@ -504,6 +513,7 @@ if tk is not None:
                     "persist_mapping": self.persist.get(),
                     "restore_numbers": self.restore_numbers.get(),
                     "verify_before_copy": self.verify_on.get(),
+                    "session_auto": self.sess_auto.get(), "session_encrypt": self.sess_encrypt.get(),
                     "autosave": self.autosave.get(), "geometry": self.geometry(),
                     "tshark_path": self.tshark_path}
 
@@ -522,7 +532,8 @@ if tk is not None:
             self.tshark_path = cfg.get("tshark_path", "")
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
-                             (self.verify_on, "verify_before_copy")):
+                             (self.verify_on, "verify_before_copy"), (self.sess_auto, "session_auto"),
+                             (self.sess_encrypt, "session_encrypt")):
                 if isinstance(cfg.get(key), bool):
                     var.set(cfg[key])
             geo = cfg.get("geometry")
@@ -1270,6 +1281,60 @@ if tk is not None:
             if p:
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(self._map_json())
+
+        # -- libreria di sessioni: salvataggio automatico, finestre «Sessioni» e «Ripristina» ----------
+        def ensure_session_password(self, parent):
+            """Se il salvataggio automatico e' cifrato e manca la password, la chiede (due volte). False se annullato."""
+            if not (self.sess_auto.get() and self.sess_encrypt.get()) or self.session_pw:
+                return True
+            while True:
+                pw = simpledialog.askstring("Password delle sessioni",
+                                            "Password per cifrare le sessioni salvate automaticamente.\n"
+                                            "Non viene scritta su disco: senza di essa non potrai riaprirle.",
+                                            show="*", parent=parent)
+                if not pw:
+                    return False
+                pw2 = simpledialog.askstring("Password delle sessioni", "Ripeti la password:", show="*", parent=parent)
+                if pw2 is None:
+                    return False
+                if pw == pw2:
+                    self.session_pw = pw
+                    return True
+                messagebox.showerror("Sessione", "Le due password non coincidono.", parent=parent)
+
+        def autosave_session(self, kind, source="", extra_dir=None):
+            """Salva la mappatura attuale nella libreria (e accanto all'output). Restituisce una frase di stato."""
+            if not self.sess_auto.get():
+                return ""
+            st = self.engine.faker.export_state()
+            if not st["rows"]:
+                return ""
+            pw = self.session_pw if self.sess_encrypt.get() else None
+            if self.sess_encrypt.get() and not pw:
+                return "Sessione NON salvata: manca la password."
+            try:
+                paths = session_autosave(st, kind, source, pw, extra_dir)
+            except OSError as e:
+                return f"Sessione non salvata: {e}"
+            self.last_session = paths[0]
+            if self.sessions_win is not None and self.sessions_win.winfo_exists():
+                self.sessions_win.refresh()
+            return (f"Sessione salvata ({len(st['rows']):,} voci" + (", cifrata" if pw else ", IN CHIARO") +
+                    f"): {os.path.basename(paths[0])}")
+
+        def open_sessions(self):
+            if self.sessions_win is not None and self.sessions_win.winfo_exists():
+                self.sessions_win.refresh()
+                self.sessions_win.lift()
+                return
+            self.sessions_win = SessionsWindow(self)
+
+        def open_restore(self, session_path=None):
+            if self.restore_win is not None and self.restore_win.winfo_exists():
+                self.restore_win._fill_maps(session_path)
+                self.restore_win.lift()
+                return
+            self.restore_win = RestoreWindow(self, session_path)
 
         # -- sessione: salva / ricarica la mappatura (opzionalmente con password) ----------
         def save_session(self):

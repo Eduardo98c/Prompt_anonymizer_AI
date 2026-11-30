@@ -5,26 +5,16 @@ AUTO-GENERATO da split_project.py a partire da prompt_anonymizer.py: NON modific
 Modifica il file unico e rigenera con:  python split_project.py"""
 
 import ipaddress
-import re
 import struct
 from collections import Counter
 from .data_names import SAFE_HOSTS
-from .pcap_defs import PCAP_DETAIL
+from .pcap_defs import PCAP_DETAIL, TXT_PER_FLOW
 from .pcap_dissect import TEXT_PORTS, _ip4, ascii_runs, dissect, entropy, printable_ratio
 from .pcap_protocols import DNS_RCODES, looks_like_tls, parse_dhcp, parse_dns, parse_http, parse_nbns, parse_snmp, parse_tls
 
-_TEXT_SECRETS = (
-    (re.compile(r"^(USER|user)\s+(\S.*)$"), (None, "user")),
-    (re.compile(r"^(PASS|pass)\s+(\S.*)$"), (None, "secret")),
-    (re.compile(r"^(AUTH\s+(?:PLAIN|LOGIN|XOAUTH2)\s+)(\S.*)$", re.I), (None, "secret")),
-    (re.compile(r"^(\S+\s+LOGIN\s+)(\S+)(\s+\S.*)?$", re.I), (None, "user")),
-)
-
-
-# ---- analisi: flussi ed eventi ----------------------------------------------------------------------------
 class PcapFlow:
     __slots__ = ("id", "proto", "a", "pa", "b", "pb", "t0", "t1", "pk", "by", "fl", "syn", "synack", "fin", "rst",
-                 "retr", "mx", "app", "host", "tls", "prev", "txt", "n_dns", "pay")
+                 "retr", "mx", "app", "host", "tls", "prev", "txt", "n_dns", "pay", "lack", "dup", "zw")
 
     def __init__(self, fid, proto, a, pa, b, pb, t):
         self.id, self.proto, self.a, self.pa, self.b, self.pb, self.t0, self.t1 = fid, proto, a, pa, b, pb, t, t
@@ -32,6 +22,7 @@ class PcapFlow:
         self.syn = self.synack = self.fin = self.rst = self.retr = self.prev = self.txt = self.n_dns = 0
         self.app = self.host = self.tls = None
         self.pay = 0
+        self.lack, self.dup, self.zw = [None, None], 0, 0
 
 
 SPECIAL_IPS = {"0.0.0.0", "255.255.255.255", "127.0.0.1", "::", "::1"}
@@ -65,6 +56,7 @@ class PcapAnalyzer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.cap = PCAP_DETAIL[cfg.get("detail", "normal")]
+        self.txt_cap = TXT_PER_FLOW[cfg.get("detail", "normal")]       # messaggi di testo (FTP/SMTP/...) per flusso
         self.t0 = self.t1 = None
         self.pkts = self.bytes = 0
         self.proto, self.links, self.unsup = Counter(), Counter(), Counter()
@@ -197,6 +189,16 @@ class PcapAnalyzer:
             fl.fin += 1
         if flags & 4:
             fl.rst += 1
+        win = pk.get("win")
+        if win == 0 and not flags & 6:
+            fl.zw += 1                                       # finestra a zero: il ricevente non riesce a smaltire
+        if not pl and (flags & 0x17) == 0x10:                # ACK puro
+            key = (pk.get("ack"), win)
+            if fl.lack[d] == key:
+                fl.dup += 1                                   # stesso ack/finestra, nessun dato: possibile perdita
+            fl.lack[d] = key
+        elif pl or flags & 0x17:
+            fl.lack[d] = None
         if pl:
             fl.pay += 1
             end = pk["seq"] + len(pl)
@@ -238,7 +240,7 @@ class PcapAnalyzer:
             return
         svc = TEXT_PORTS.get(sport) or TEXT_PORTS.get(dport)
         if printable_ratio(pl) >= 0.85 and len(pl) >= 3 and (svc or fl.txt < 4):
-            if fl.txt < 8:
+            if fl.txt < (self.txt_cap if svc else 8):
                 fl.txt += 1
                 fl.app = fl.app or svc
                 self._other(rel, fl, d, svc or "text", pl[:300].decode("latin-1"))
@@ -299,7 +301,7 @@ class PcapAnalyzer:
             svc = TEXT_PORTS.get(sp) or TEXT_PORTS.get(dp)
             if svc and printable_ratio(pl) >= 0.85:
                 fl.app = fl.app or svc
-                if fl.txt < 8:
+                if fl.txt < self.txt_cap:
                     fl.txt += 1
                     self._other(rel, fl, d, svc, pl[:300].decode("latin-1"))
                 return svc
@@ -328,27 +330,41 @@ class PcapAnalyzer:
 
     # -- fine lettura: anomalie derivate dai flussi -----------------------------------------------------------------------
     def finish(self):
-        syn_only, rst, retr, scan = 0, 0, 0, {}
+        syn_only, rst, retr, dup, zw, scan, sweep = 0, 0, 0, 0, 0, {}, {}
         for fl in self.flow_list:
             if fl.proto == "TCP":
                 if fl.syn and not fl.synack and fl.pk[1] == 0:
                     syn_only += 1
+                if fl.syn and fl.pay == 0 and sum(fl.pk) <= 4:        # tentativo di connessione senza dati: aperta o chiusa
                     s = scan.setdefault((fl.a, fl.b), set())
                     if len(s) < 100000:
                         s.add(fl.pb)
+                    sw = sweep.setdefault((fl.a, fl.pb), set())
+                    if len(sw) < 100000:
+                        sw.add(fl.b)
                 if fl.rst:
                     rst += 1
                 retr += fl.retr
+                dup += fl.dup
+                zw += fl.zw
         if syn_only:
             self.anom["TCP flows with SYN and no reply"] = syn_only
         if rst:
             self.anom["TCP flows with RST"] = rst
         if retr:
             self.anom["TCP retransmitted segments"] = retr
+        if dup:
+            self.anom["TCP duplicate ACKs (possible packet loss)"] = dup
+        if zw:
+            self.anom["TCP zero-window segments (receiver overloaded)"] = zw
         for (a, b), ports in scan.items():
             if len(ports) >= 20:
                 self.anom_ex.setdefault("possible port scan", []).append((a, b, len(ports)))
                 self.anom["possible port scan"] += 1
+        for (a, port), hosts in sweep.items():
+            if len(hosts) >= 20:
+                self.anom_ex.setdefault("possible host sweep", []).append((a, port, len(hosts)))
+                self.anom["possible host sweep"] += 1
         for ip, macs in self.arp_macs.items():
             if len(macs) > 1:
                 self.anom["ARP: same IP answered by several MACs"] += 1

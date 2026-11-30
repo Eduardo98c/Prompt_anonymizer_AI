@@ -12,8 +12,8 @@ from collections import Counter
 from .checks import iban_ok, luhn_ok, shannon
 from .constants import Finding, Item, Match, P, Result
 from .data_names import CODE_ALLOW, FIRST_NAMES, LAST_NAMES, PARTICLES, SAFE_HOSTS, SAFE_USERS, STOP
-from .faker import Faker, PLACEHOLDER, key_category, person_shape
-from .patterns import DEFAULT_NUM, RE_ADDRESS, RE_BEARER, RE_CAPSEQ, RE_CARD, RE_CF, RE_CLI, RE_CODE1, RE_CODE2, RE_CONN, RE_D_COMPACT, RE_D_DMY, RE_D_EPOCH, RE_D_ISO, RE_D_TEXT, RE_EMAIL, RE_ENTROPY, RE_HASH, RE_HOST, RE_IBAN, RE_IKV, RE_INSERT, RE_IPMASK, RE_IPV4, RE_IPV6, RE_LKV, RE_MAC, RE_NUM, RE_PATH, RE_PEM, RE_PHONE, RE_PIVA, RE_QKV, RE_SQLPW, RE_SQLSTR, RE_TIME, RE_TITLE, RE_TOKENS, RE_UUID, RE_WORD, RE_YEAR
+from .faker import Faker, PLACEHOLDER, is_stop_word, key_category, person_shape
+from .patterns import DEFAULT_NUM, RE_ADDRESS, RE_BEARER, RE_CAPSEQ, RE_CARD, RE_CF, RE_CLI, RE_CODE1, RE_CODE2, RE_CONN, RE_D_COMPACT, RE_D_DMY, RE_D_EPOCH, RE_D_ISO, RE_D_TEXT, RE_EMAIL, RE_ENTROPY, RE_HASH, RE_HOST, RE_IBAN, RE_IKV, RE_INSERT, RE_IPMASK, RE_IPV4, RE_IPV6, RE_JOINED_NAME, RE_LKV, RE_MAC, RE_NUM, RE_PATH, RE_PEM, RE_PHONE, RE_PIVA, RE_QKV, RE_SQLPW, RE_SQLSTR, RE_TIME, RE_TITLE, RE_TOKENS, RE_UUID, RE_WORD, RE_YEAR
 from .terms import term_patterns
 from .textio import Cancelled, chunk_stream, line_starts
 
@@ -351,6 +351,17 @@ class Anonymizer:
                     break
 
     def _detect_names(self, text, add):
+        # nome_cognome / nome.cognome / nome-cognome (nomi di file, percorsi, account): entrambe le parti note
+        for m in RE_JOINED_NAME.finditer(text):
+            a, sep, b = m.group(1), m.group(2), m.group(3)
+            ta, tb = a.title(), b.title()
+            if is_stop_word(ta) or is_stop_word(tb):
+                continue
+            ka, kb = ta in FIRST_NAMES, tb in FIRST_NAMES
+            la, lb = ta in LAST_NAMES, tb in LAST_NAMES
+            if (ka and (kb or lb)) or (la and kb):
+                add(m.start(1), m.end(1), "first" if ka else "last", P["names"])
+                add(m.start(3), m.end(3), "last" if (lb or not kb) else "first", P["names"])
         for m in RE_CAPSEQ.finditer(text):
             toks = [(t.group(), m.start() + t.start(), m.start() + t.end())
                     for t in RE_WORD.finditer(m.group())]
@@ -424,10 +435,23 @@ class Anonymizer:
         ms = self._detect(text, opts, custom.splitlines())
         ms = [m for m in ms if text[m.start:m.end].lower() not in ign]
 
-        def overlaps(m, ranges):
-            return any(m.start < e and m.end > s for s, e in ranges)
+        def merged(ranges):
+            """Intervalli ordinati e uniti: il controllo di sovrapposizione diventa logaritmico (pcap con migliaia di span)."""
+            out = []
+            for a, b in sorted((r[0], r[1]) for r in ranges):
+                if out and a <= out[-1][1]:
+                    out[-1][1] = max(out[-1][1], b)
+                else:
+                    out.append([a, b])
+            return [x[0] for x in out], [x[1] for x in out]
+
+        def overlaps(m, rng):
+            starts, ends = rng
+            i = bisect.bisect_left(starts, m.end) - 1          # ultimo intervallo che inizia prima della fine di m
+            return i >= 0 and ends[i] > m.start
         if scope:
-            ms = [m for m in ms if overlaps(m, scope)]
+            scope_m = merged(scope)
+            ms = [m for m in ms if overlaps(m, scope_m)]
         for fr in force or []:
             s, e = max(0, fr[0]), min(len(text), fr[1])
             fcat = fr[2] if len(fr) > 2 else "custom"
@@ -438,7 +462,8 @@ class Anonymizer:
             if e > s:
                 ms.append(Match(s, e, fcat, -1, None))
         if protect:
-            ms = [m for m in ms if not overlaps(m, protect)]
+            prot_m = merged(protect)
+            ms = [m for m in ms if not overlaps(m, prot_m)]
         ms.sort(key=lambda m: (m.prio, -(m.end - m.start), m.start))
         taken = bytearray(len(text))
         acc = []
@@ -463,8 +488,11 @@ class Anonymizer:
         pieces.append(text[pos:])
         return Result("".join(pieces), items)
 
-    def restore(self, text, numbers=True):
-        return self.faker.restore(text, numbers)
+    def restore(self, text, numbers=True, stats=None):
+        return self.faker.restore(text, numbers, stats)
+
+    def merge_state(self, st):
+        return self.faker.merge_state(st)
 
     def process(self, blocks, sink, opts, custom="", ignore="", reset=False, progress=None,
                 cancel=None, index=None):

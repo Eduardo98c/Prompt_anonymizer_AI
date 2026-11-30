@@ -46,7 +46,9 @@ def _iban_num(s):
 
 def iban_ok(s):
     s = s.replace(" ", "").upper()
-    return 15 <= len(s) <= 34 and _iban_num(s[4:] + s[:4]) % 97 == 1
+    if not (15 <= len(s) <= 34 and s.isascii() and s.isalnum()):      # caratteri non ASCII: non e' un IBAN
+        return False
+    return _iban_num(s[4:] + s[:4]) % 97 == 1
 
 
 _CF_ODD = [1, 0, 5, 7, 9, 13, 15, 17, 19, 21, 2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 16, 10, 22,

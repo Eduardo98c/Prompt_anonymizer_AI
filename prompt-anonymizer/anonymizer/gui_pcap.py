@@ -6,21 +6,540 @@ Modifica il file unico e rigenera con:  python split_project.py"""
 
 import bisect
 import os
+import shutil
+import subprocess
 import sys
+import threading
 from .batch import fmt_size
-from .compat import filedialog, messagebox, tk, ttk
+from .compat import ScrolledText, filedialog, messagebox, simpledialog, tk, ttk
 from .config import sanitize_profile
 from .constants import GROUP, GROUP_COLOR, OPTIONS, THEME
+from .faker import Faker
 from .pcap_defs import PCAP_AUTO_PKTS, PCAP_CHOICES, PCAP_COVERED, PCAP_FIELD_LABELS, PCAP_RISKY, PcapError, pcap_rules, sanitize_pcap
 from .pcap_report import coverage_lines, coverage_state
 from .pcap_run import pcap_key, pcap_load, pcap_render
 from .pcap_tshark import find_tshark
+from .pcap_zeek import ZEEK_IMAGE, zeek_probe, zeek_pull_image, zeek_status_text
+from .session import SessionError, session_info, session_is_encrypted, session_loads
+from .session_store import SESSION_KINDS, restore_file, restore_folder, session_default_label, session_list, session_unique_path, session_write, sessions_dir
 from .terms import format_terms, merge_lines
-from .textio import Cancelled, text_blocks
+from .textio import Cancelled, open_text_source, text_blocks
 if tk is not None:
     from .gui_theme import gradient_strip
 
 if tk is not None:
+
+    def open_folder(path):
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError:
+            pass
+
+
+    def session_state_interactive(app, parent, path):
+        """Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida."""
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as e:
+            messagebox.showerror("Sessione", str(e), parent=parent)
+            return None
+        pw = None
+        for attempt in range(3):
+            if session_is_encrypted(text):
+                if app.session_pw and attempt == 0:
+                    pw = app.session_pw
+                else:
+                    pw = simpledialog.askstring("Password", f"«{os.path.basename(path)}» e' protetta. Password:",
+                                                show="*", parent=parent)
+                    if pw is None:
+                        return None
+            try:
+                return session_loads(text, pw)
+            except SessionError as e:
+                if session_is_encrypted(text) and attempt < 2 and "Password" in str(e):
+                    messagebox.showerror("Sessione", str(e) + " Riprova.", parent=parent)
+                    pw = None
+                    app.session_pw = app.session_pw if attempt else None
+                    continue
+                messagebox.showerror("Sessione", str(e), parent=parent)
+                return None
+        return None
+
+
+    class SessionsWindow(tk.Toplevel):
+        """Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina."""
+        def __init__(self, app):
+            super().__init__(app)
+            self.app = app
+            self.title("Sessioni di mappatura")
+            self.configure(bg=THEME["bg"])
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(900, sw - 60)}x{min(560, sh - 110)}+60+60")
+            self.minsize(700, 420)
+            self.items = []
+            gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(
+                fill="x", side="bottom", padx=10, pady=4)
+            top = ttk.Frame(self, padding=(10, 8, 10, 0))
+            top.pack(fill="x")
+            self.active_lbl = ttk.Label(top, text="")
+            self.active_lbl.pack(side="left")
+            ttk.Button(top, text="Azzera la mappatura attuale", command=self.reset_current).pack(side="right")
+            of = ttk.LabelFrame(self, text="Salvataggio automatico", padding=8)
+            of.pack(fill="x", padx=10, pady=6)
+            ttk.Checkbutton(of, text="Al termine di ogni PCAP e di ogni cartella salva la sessione "
+                                     "(nella libreria; se cifrata, per le cartelle anche accanto all'output)",
+                            variable=app.sess_auto).pack(anchor="w")
+            ttk.Checkbutton(of, text="Cifra con password (chiesta una volta, tenuta in memoria finche' il programma "
+                                     "resta aperto)", variable=app.sess_encrypt,
+                            command=self._enc_toggled).pack(anchor="w")
+            ttk.Label(of, style="Muted.TLabel", wraplength=820, justify="left", text=(
+                "Una sessione contiene i dati ORIGINALI: senza password sono leggibili da chiunque abbia il file. "
+                "Con la cifratura il nome del file elaborato resta dentro la parte protetta.")).pack(anchor="w")
+            fr = ttk.Frame(self, padding=(10, 0))
+            fr.pack(fill="both", expand=True)
+            cols = ("name", "kind", "created", "entries", "enc")
+            self.tree = ttk.Treeview(fr, columns=cols, show="headings", selectmode="browse")
+            for c, w, lab, an in (("name", 330, "Sessione", "w"), ("kind", 80, "Tipo", "w"),
+                                  ("created", 140, "Creata", "w"), ("entries", 70, "Voci", "e"),
+                                  ("enc", 80, "Cifrata", "center")):
+                self.tree.heading(c, text=lab)
+                self.tree.column(c, width=w, anchor=an, stretch=(c == "name"))
+            ys = ttk.Scrollbar(fr, command=self.tree.yview)
+            self.tree.configure(yscrollcommand=ys.set)
+            ys.pack(side="right", fill="y")
+            self.tree.pack(fill="both", expand=True)
+            self.tree.bind("<Double-1>", lambda e: self.load())
+            b1 = ttk.Frame(self, padding=(10, 6, 10, 0))
+            b1.pack(fill="x")
+            ttk.Button(b1, text="Carica (sostituisce)", style="Accent.TButton", command=self.load).pack(side="left")
+            ttk.Button(b1, text="Unisci alla mappatura attuale", command=self.merge).pack(side="left", padx=6)
+            ttk.Button(b1, text="⟲ Ripristina una risposta AI con questa…", command=self.restore_with).pack(side="left")
+            b2 = ttk.Frame(self, padding=(10, 4, 10, 4))
+            b2.pack(fill="x")
+            ttk.Button(b2, text="Rinomina…", command=self.rename).pack(side="left")
+            ttk.Button(b2, text="Elimina…", command=self.delete).pack(side="left", padx=6)
+            ttk.Button(b2, text="Importa da file…", command=self.import_file).pack(side="left")
+            ttk.Button(b2, text="Salva la mappatura attuale…", command=self.save_current).pack(side="left", padx=6)
+            ttk.Button(b2, text="📂 Apri cartella", command=lambda: open_folder(sessions_dir())).pack(side="left")
+            self.refresh()
+
+        # -- elenco
+        def _enc_toggled(self):
+            if self.app.sess_encrypt.get():
+                if not self.app.ensure_session_password(self):
+                    self.app.sess_encrypt.set(False)
+            else:
+                self.app.session_pw = None
+
+        def refresh(self):
+            app = self.app
+            n = len(app.engine.faker.rows)
+            self.active_lbl.configure(text=f"Mappatura attuale: {n:,} voci" + (f"  ·  ultima sessione salvata: "
+                                      f"{os.path.basename(app.last_session)}" if app.last_session else ""))
+            keep = None
+            sel = self.tree.selection()
+            if sel and int(sel[0]) < len(self.items):
+                keep = self.items[int(sel[0])]["path"]
+            self.items = session_list()
+            self.tree.delete(*self.tree.get_children())
+            for k, it in enumerate(self.items):
+                self.tree.insert("", "end", iid=str(k), values=(
+                    it["name"], SESSION_KINDS.get(it["kind"], it["kind"] or "-"), it["created"][:16],
+                    f"{it['entries']:,}", "sì" if it["encrypted"] else "no"))
+                if it["path"] == keep:
+                    self.tree.selection_set(str(k))
+            self.status.set(f"{len(self.items)} sessioni in {sessions_dir(False)}" if self.items else
+                            f"Nessuna sessione salvata in {sessions_dir(False)}")
+
+        def _sel(self):
+            s = self.tree.selection()
+            if not s:
+                messagebox.showinfo("Sessioni", "Seleziona una sessione dall'elenco.", parent=self)
+                return None
+            return self.items[int(s[0])]
+
+        # -- azioni
+        def load(self):
+            it = self._sel()
+            if not it:
+                return
+            if self.app.engine.faker.rows and not messagebox.askyesno(
+                    "Carica sessione", "La mappatura attuale verra' sostituita da quella della sessione.\n"
+                                       "(Per tenere entrambe usa «Unisci».)\nContinuo?", parent=self):
+                return
+            st = session_state_interactive(self.app, self, it["path"])
+            if st is None:
+                return
+            try:
+                self.app.engine.load_state(st)
+            except (ValueError, TypeError, KeyError) as e:
+                messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                return
+            self.app.persist.set(True)
+            self.app._refresh_map()
+            self.refresh()
+            self.status.set(f"Caricata «{it['name']}»: {len(self.app.engine.faker.rows):,} voci.")
+
+        def merge(self):
+            it = self._sel()
+            if not it:
+                return
+            st = session_state_interactive(self.app, self, it["path"])
+            if st is None:
+                return
+            try:
+                added, conflicts = self.app.engine.merge_state(st)
+            except (ValueError, TypeError, KeyError) as e:
+                messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                return
+            self.app.persist.set(True)
+            self.app._refresh_map()
+            self.refresh()
+            msg = f"Unite {added:,} voci nuove da «{it['name']}»."
+            if conflicts:
+                msg += (f" {conflicts:,} voci in conflitto (stesso originale con falso diverso, o stesso falso per "
+                        "originali diversi) sono rimaste come nella mappatura attuale: per ripristinare quelle "
+                        "risposte usa «Ripristina una risposta AI con questa».")
+            self.status.set(msg)
+            if conflicts:
+                messagebox.showwarning("Unione", msg, parent=self)
+
+        def restore_with(self):
+            it = self._sel()
+            if it:
+                self.app.open_restore(it["path"])
+
+        def rename(self):
+            it = self._sel()
+            if not it:
+                return
+            new = simpledialog.askstring("Rinomina", "Nuovo nome della sessione:", initialvalue=it["name"], parent=self)
+            if not new or new.strip() == it["name"]:
+                return
+            try:
+                os.replace(it["path"], session_unique_path(os.path.dirname(it["path"]), new.strip()))
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def delete(self):
+            it = self._sel()
+            if not it or not messagebox.askyesno(
+                    "Elimina", f"Eliminare «{it['name']}»?\nSenza di essa non potrai piu' ripristinare le risposte "
+                               "dell'AI relative a quell'elaborazione.", icon="warning", parent=self):
+                return
+            try:
+                os.remove(it["path"])
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def import_file(self):
+            p = filedialog.askopenfilename(parent=self, title="Importa sessione",
+                                           filetypes=[("Sessione", "*.json"), ("Tutti i file", "*.*")])
+            if not p:
+                return
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    info = session_info(fh.read())
+                if info is None:
+                    messagebox.showerror("Sessione", "Non e' un file di sessione di Prompt Anonymizer.", parent=self)
+                    return
+                shutil.copy2(p, session_unique_path(sessions_dir(), os.path.splitext(os.path.basename(p))[0]))
+            except (OSError, UnicodeDecodeError) as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def save_current(self):
+            app = self.app
+            st = app.engine.faker.export_state()
+            if not st["rows"]:
+                messagebox.showinfo("Sessione", "La mappatura attuale e' vuota.", parent=self)
+                return
+            name = simpledialog.askstring("Salva sessione", "Nome della sessione:",
+                                          initialvalue=session_default_label("mappatura", "", False), parent=self)
+            if not name:
+                return
+            pw = app.session_pw if app.sess_encrypt.get() else None
+            if not pw:
+                pw = simpledialog.askstring("Password (facoltativa)", "Password per cifrare la sessione "
+                                            "(vuoto = in chiaro):", show="*", parent=self)
+                if pw is None:
+                    return
+            try:
+                session_write(session_unique_path(sessions_dir(), name.strip()), st, pw or None,
+                              {"kind": "mappatura"})
+            except OSError as e:
+                messagebox.showerror("Sessione", str(e), parent=self)
+                return
+            self.refresh()
+
+        def reset_current(self):
+            if self.app.engine.faker.rows and not messagebox.askyesno(
+                    "Azzera", "Azzerare la mappatura attuale?\nSe non e' salvata in una sessione, non potrai "
+                              "ripristinare le risposte dell'AI.", icon="warning", parent=self):
+                return
+            self.app.reset_map()
+            self.refresh()
+
+
+    class RestoreWindow(tk.Toplevel):
+        """Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
+        oppure con una sessione salvata."""
+        CURRENT = "Mappatura attuale"
+
+        def __init__(self, app, session_path=None):
+            super().__init__(app)
+            self.app = app
+            self.title("Ripristina i dati originali (risposta dell'AI)")
+            self.configure(bg=THEME["bg"])
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1000, sw - 60)}x{min(680, sh - 110)}+50+50")
+            self.minsize(760, 460)
+            self.sessions = []
+            self._cache = {}            # percorso sessione -> Faker (una sola decifratura)
+            self._warned = set()
+            gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w", wraplength=960).pack(
+                fill="x", side="bottom", padx=10, pady=4)
+            top = ttk.Frame(self, padding=(10, 8))
+            top.pack(fill="x")
+            ttk.Label(top, text="Mappatura da usare:").pack(side="left")
+            self.map_var = tk.StringVar()
+            self.map_box = ttk.Combobox(top, state="readonly", textvariable=self.map_var, width=52)
+            self.map_box.pack(side="left", padx=6)
+            ttk.Button(top, text="Altro file…", command=self.pick_file).pack(side="left")
+            ttk.Button(top, text="Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
+            self.nums = tk.BooleanVar(value=app.restore_numbers.get())
+            ttk.Checkbutton(top, text="Ripristina anche i numeri", variable=self.nums).pack(side="left", padx=10)
+            nb = ttk.Notebook(self)
+            nb.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+            t1, t2 = ttk.Frame(nb, padding=6), ttk.Frame(nb, padding=6)
+            nb.add(t1, text="Testo o file")
+            nb.add(t2, text="Cartella")
+            # -- testo
+            ttk.Label(t1, text="Incolla qui la risposta dell'AI (con i dati finti):").pack(anchor="w")
+            self.src = ScrolledText(t1, wrap="word", height=8, font=app._mono(), undo=True)
+            self.src.pack(fill="both", expand=True)
+            rb = ttk.Frame(t1)
+            rb.pack(fill="x", pady=4)
+            ttk.Button(rb, text="⟲ Ripristina", style="Accent.TButton", command=self.run_text).pack(side="left")
+            ttk.Button(rb, text="Apri file…", command=self.open_text).pack(side="left", padx=6)
+            ttk.Button(rb, text="Copia", command=self.copy).pack(side="left")
+            ttk.Button(rb, text="Salva…", command=self.save).pack(side="left", padx=6)
+            ttk.Button(rb, text="Ripristina un file e salva…", command=self.run_file).pack(side="left", padx=6)
+            ttk.Label(t1, text="Risposta con i dati originali:").pack(anchor="w")
+            self.dst = ScrolledText(t1, wrap="word", height=8, font=app._mono())
+            self.dst.pack(fill="both", expand=True)
+            # -- cartella
+            ttk.Label(t2, style="Muted.TLabel", wraplength=900, justify="left", text=(
+                "Ripristina tutti i file di testo di una cartella (risposte dell'AI salvate come .txt/.md/.csv/…), "
+                "mantenendo la struttura. I file originali non vengono modificati: i ripristinati vanno in un'altra "
+                "cartella.")).pack(anchor="w", pady=(0, 6))
+            self.in_var, self.out_var = tk.StringVar(), tk.StringVar()
+            for lab, var, cmd in (("Cartella con le risposte dell'AI", self.in_var, self.pick_in),
+                                  ("Cartella di output", self.out_var, self.pick_out)):
+                fr = ttk.Frame(t2)
+                fr.pack(fill="x", pady=2)
+                ttk.Label(fr, text=lab, width=32).pack(side="left")
+                ttk.Entry(fr, textvariable=var).pack(side="left", fill="x", expand=True)
+                ttk.Button(fr, text="Sfoglia…", command=cmd).pack(side="left", padx=4)
+            fb = ttk.Frame(t2)
+            fb.pack(fill="x", pady=6)
+            self.go = ttk.Button(fb, text="⟲ Ripristina la cartella", style="Accent.TButton", command=self.run_folder)
+            self.go.pack(side="left")
+            self.log = ScrolledText(t2, wrap="none", height=12, font=app._mono(), state="disabled")
+            self.log.pack(fill="both", expand=True)
+            self._fill_maps(session_path)
+
+        # -- mappatura da usare
+        def _fill_maps(self, select=None):
+            self.sessions = session_list()
+            names = [f"{self.CURRENT} ({len(self.app.engine.faker.rows):,} voci)"]
+            names += [f"{it['name']}  ·  {SESSION_KINDS.get(it['kind'], '-')}  ·  {it['entries']:,} voci"
+                      + ("  ·  cifrata" if it["encrypted"] else "") for it in self.sessions]
+            self.map_box.configure(values=names)
+            self.paths = [None] + [it["path"] for it in self.sessions]
+            idx = 0
+            if select:
+                if select not in self.paths:
+                    self.paths.append(select)
+                    names.append(os.path.basename(select))
+                    self.map_box.configure(values=names)
+                idx = self.paths.index(select)
+            self.map_box.current(idx)
+
+        def pick_file(self):
+            p = filedialog.askopenfilename(parent=self, title="File di sessione",
+                                           filetypes=[("Sessione", "*.json"), ("Tutti i file", "*.*")])
+            if p:
+                self._fill_maps(p)
+
+        def _warn_dups(self, f):
+            """Sessioni create con versioni precedenti possono avere lo stesso falso per piu' originali."""
+            if id(f) in self._warned:
+                return
+            self._warned.add(id(f))
+            d = f.duplicates()
+            if d:
+                ex = "; ".join(f"{k} ← {' / '.join(v[:3])}" for k, v in list(d.items())[:3])
+                messagebox.showwarning(
+                    "Mappatura ambigua",
+                    f"{len(d):,} valori finti corrispondono a piu' originali (la sessione e' stata creata con una "
+                    f"versione precedente del programma). Il ripristino di quei valori puo' dare l'originale "
+                    f"sbagliato.\n\nEsempi: {ex}\n\nLe nuove elaborazioni non hanno questo problema: rigenera i "
+                    "file se puoi.", parent=self)
+
+        def _faker(self):
+            """Faker da usare per il ripristino (None se annullato)."""
+            i = self.map_box.current()
+            path = self.paths[i] if 0 <= i < len(self.paths) else None
+            if path is None:
+                if not self.app.engine.faker.rows:
+                    messagebox.showinfo("Ripristino", "La mappatura attuale e' vuota: scegli una sessione salvata "
+                                                      "(o carica un file di sessione).", parent=self)
+                    return None
+                self._warn_dups(self.app.engine.faker)
+                return self.app.engine.faker
+            if path not in self._cache:
+                st = session_state_interactive(self.app, self, path)
+                if st is None:
+                    return None
+                try:
+                    f = Faker()
+                    f.import_state(st)
+                except (ValueError, TypeError, KeyError) as e:
+                    messagebox.showerror("Sessione", f"File non valido: {e}", parent=self)
+                    return None
+                self._cache[path] = f
+            self._warn_dups(self._cache[path])
+            return self._cache[path]
+
+        # -- testo / file
+        def run_text(self):
+            f = self._faker()
+            if f is None:
+                return
+            stats = [0]
+            out = f.restore(self.src.get("1.0", "end-1c"), self.nums.get(), stats)
+            self.dst.delete("1.0", "end")
+            self.dst.insert("1.0", out)
+            self.status.set(f"{stats[0]:,} valori originali reinseriti." if stats[0] else
+                            "Nessun valore da ripristinare: la mappatura scelta e' quella giusta per questa risposta?")
+
+        def open_text(self):
+            p = filedialog.askopenfilename(parent=self, title="Apri la risposta dell'AI")
+            if not p:
+                return
+            try:
+                blocks, _e, _b, _er = open_text_source(p)
+                text = "".join(b for b, _f in blocks)
+            except OSError as e:
+                messagebox.showerror("Ripristino", str(e), parent=self)
+                return
+            self.src.delete("1.0", "end")
+            self.src.insert("1.0", text)
+            self.run_text()
+
+        def copy(self):
+            self.clipboard_clear()
+            self.clipboard_append(self.dst.get("1.0", "end-1c"))
+            self.status.set("Testo ripristinato copiato.")
+
+        def save(self):
+            p = filedialog.asksaveasfilename(parent=self, defaultextension=".txt", title="Salva il testo ripristinato")
+            if p:
+                with open(p, "w", encoding="utf-8", errors="replace", newline="") as fh:
+                    fh.write(self.dst.get("1.0", "end-1c"))
+
+        def run_file(self):
+            f = self._faker()
+            if f is None:
+                return
+            p = filedialog.askopenfilename(parent=self, title="File con la risposta dell'AI")
+            if not p:
+                return
+            base, ext = os.path.splitext(p)
+            q = filedialog.asksaveasfilename(parent=self, title="Salva il file ripristinato",
+                                             initialfile=os.path.basename(base) + "_ripristinato" + ext)
+            if not q:
+                return
+            if os.path.abspath(q) == os.path.abspath(p):
+                messagebox.showerror("Ripristino", "Scegli un file di destinazione diverso dall'originale.", parent=self)
+                return
+            try:
+                n = restore_file(f, p, q, self.nums.get())
+            except (OSError, ValueError) as e:
+                messagebox.showerror("Ripristino", str(e), parent=self)
+                return
+            self.status.set(f"{n:,} valori originali reinseriti → {q}")
+
+        # -- cartella
+        def pick_in(self):
+            d = filedialog.askdirectory(parent=self, title="Cartella con le risposte dell'AI")
+            if d:
+                self.in_var.set(d)
+                if not self.out_var.get():
+                    self.out_var.set(d.rstrip("/\\") + "_ripristinato")
+
+        def pick_out(self):
+            d = filedialog.askdirectory(parent=self, title="Cartella di output")
+            if d:
+                self.out_var.set(d)
+
+        def _log(self, line):
+            self.log.configure(state="normal")
+            self.log.insert("end", line + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+
+        def run_folder(self):
+            src, dst = self.in_var.get().strip(), self.out_var.get().strip()
+            if not src or not os.path.isdir(src) or not dst:
+                messagebox.showerror("Ripristino", "Scegli la cartella delle risposte e quella di output.", parent=self)
+                return
+            if os.path.abspath(src) == os.path.abspath(dst):
+                messagebox.showerror("Ripristino", "L'output deve essere diverso dalla cartella di origine.", parent=self)
+                return
+            if self.app.busy:
+                self.status.set("Un'altra elaborazione e' in corso.")
+                return
+            f = self._faker()
+            if f is None:
+                return
+            numbers = self.nums.get()
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+
+            def func(progress, cancel):
+                return restore_folder(f, src, dst, numbers, cancel, progress)
+
+            def done(res, err):
+                if err is not None:
+                    self.status.set("Annullato." if isinstance(err, Cancelled) else f"Errore: {err}")
+                    return
+                ok = [r for r in res if r[1] == "ok"]
+                for rel, st, info in res:
+                    self._log(f"{st:8} {rel}" + (f"  ({info:,} valori)" if st == "ok" else f"  ({info})"))
+                tot = sum(r[2] for r in ok)
+                self.status.set(f"{len(ok)} file ripristinati ({tot:,} valori) → {dst}")
+                if ok and not tot:
+                    self.status.set(self.status.get() + " — nessun valore trovato: mappatura sbagliata?")
+            self.app._run_task("Ripristino la cartella", func, done, True)
+
 
     class PcapWindow(tk.Toplevel):
         """Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato."""
@@ -28,7 +547,9 @@ if tk is not None:
             super().__init__(app)
             self.app = app
             self.title("PCAP → testo anonimizzato per l'AI")
-            self.geometry("1180x760")
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self.geometry(f"{min(1180, sw - 60)}x{min(760, sh - 110)}+30+30")
+            self.minsize(860, 480)
             self.configure(bg=THEME["bg"])
             self.path = None
             self.result = None
@@ -40,6 +561,9 @@ if tk is not None:
             self.vars, self.rule_vars = {}, {}
             pc = self._pcfg()
             gradient_strip(self, 4).pack(fill="x")
+            self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
+            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(
+                fill="x", side="bottom", padx=10, pady=4)          # per prima: resta visibile anche con finestra bassa
             bar = ttk.Frame(self, padding=(10, 8))
             bar.pack(fill="x")
             ttk.Button(bar, text="📂 Apri pcap/pcapng…", style="Accent.TButton", command=self.open_pcap).pack(side="left")
@@ -47,6 +571,8 @@ if tk is not None:
             ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
+            ttk.Button(bar, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
             self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
             self.file_lbl.pack(side="left", padx=10)
             body = ttk.PanedWindow(self, orient="horizontal")
@@ -85,7 +611,7 @@ if tk is not None:
             of = ttk.LabelFrame(tab1, text="Report", padding=8)
             of.pack(fill="x", pady=6)
             self.combos = {}
-            for k, lab in (("engine", "Motore"), ("detail", "Livello di dettaglio"),
+            for k, lab in (("engine", "Motore"), ("zeek", "Zeek (analisi aggiuntiva)"), ("detail", "Livello di dettaglio"),
                            ("time", "Tempi"), ("unknown", "Contenuti non riconosciuti")):
                 ttk.Label(of, text=lab).pack(anchor="w")
                 v = tk.StringVar(value=dict(PCAP_CHOICES[k])[pc[k]])
@@ -107,6 +633,16 @@ if tk is not None:
             self.ts_lbl.pack(anchor="w")
             self.ts_var.trace_add("write", lambda *_: self._ts_changed())
             self._ts_changed()
+            zf = ttk.LabelFrame(tab3, text="Zeek (facoltativo)", padding=8)
+            zf.pack(fill="x", pady=(8, 0))
+            self.zk_lbl = ttk.Label(zf, text="Rilevo…", style="Muted.TLabel", wraplength=320, justify="left")
+            self.zk_lbl.pack(anchor="w")
+            zr = ttk.Frame(zf)
+            zr.pack(fill="x", pady=3)
+            ttk.Button(zr, text="Rileva", command=lambda: self.detect_zeek(True)).pack(side="left")
+            self.zk_pull = ttk.Button(zr, text="Scarica immagine Docker…", command=self.pull_zeek)
+            self.zk_pull.pack(side="left", padx=4)
+            self.after(300, lambda: self.detect_zeek(False))
             ttk.Label(tab3, style="Muted.TLabel", wraplength=340, justify="left", text=(
                 "Il pcap non viene modificato né riscritto: si ottiene un report testuale (riepilogo, flussi, DNS, "
                 "HTTP, TLS, altri protocolli, anteprime, anomalie, pacchetti) con dati falsi coerenti con il resto "
@@ -141,8 +677,7 @@ if tk is not None:
                     t.bind(ev, lambda e, i=len(self.texts): self._popup(i, e))
                 self.texts.append(t)
             self.orig, self.out = self.texts
-            self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
-            ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(fill="x", padx=10, pady=4)
+
 
         # -- profilo scelto in questa finestra
         def _prof_data(self):
@@ -449,6 +984,47 @@ if tk is not None:
             self.ts_lbl.configure(text=(f"Trovato: {exe}" if exe else
                                         "Non trovato: uso il lettore interno (funziona lo stesso, con meno dettagli)."))
 
+        def detect_zeek(self, refresh=False):
+            """Controlla in un thread (docker/wsl possono impiegare qualche secondo)."""
+            self.zk_lbl.configure(text="Controllo Zeek (locale, WSL, Docker)…")
+
+            def work():
+                try:
+                    txt = zeek_status_text(self.pc_zeek_mode(), refresh)
+                    can = zeek_probe()["docker"].get("can_pull", False)
+                except Exception as e:                      # mai bloccare la GUI per un controllo
+                    txt, can = f"Controllo non riuscito: {e}", False
+                try:
+                    self.after(0, lambda: self._zeek_shown(txt, can))
+                except (tk.TclError, RuntimeError):
+                    pass
+            threading.Thread(target=work, daemon=True).start()
+
+        def pc_zeek_mode(self):
+            v = self.combos["zeek"].get()
+            return next((val for val, lab in PCAP_CHOICES["zeek"] if lab == v), "off")
+
+        def _zeek_shown(self, txt, can_pull):
+            try:
+                self.zk_lbl.configure(text=txt)
+                self.zk_pull.configure(state="normal" if can_pull else "disabled")
+            except tk.TclError:
+                pass
+
+        def pull_zeek(self):
+            if not messagebox.askyesno("Zeek in Docker", f"Scaricare l'immagine {ZEEK_IMAGE}?\n"
+                                       "Sono circa 1 GB, una volta sola. Serve connessione a Internet.", parent=self):
+                return
+
+            def done(val, err):
+                if err is not None:
+                    self.status.set("Download annullato." if isinstance(err, Cancelled) else f"Errore: {err}")
+                else:
+                    self.status.set(val[1])
+                self.detect_zeek(True)
+            self.app._run_task("Scarico l'immagine di Zeek", lambda prog, cancel: zeek_pull_image(cancel, prog), done,
+                               True)
+
         def browse_ts(self):
             p = filedialog.askopenfilename(title="Percorso di tshark", parent=self)
             if p:
@@ -481,6 +1057,9 @@ if tk is not None:
             exe = find_tshark(app.tshark_path)
             engine = app.engine
             cached = (not reload and self.loaded is not None and self.loaded.key == pcap_key(path, cfg, exe))
+            if not cached and not app.ensure_session_password(self):
+                self.status.set("Annullato: serve la password per cifrare la sessione (o disattiva la cifratura).")
+                return
             if reset and not cached:
                 engine.reset()
             if cached and self._small():          # pcap medio-piccolo: rigenero subito dal testo letto
@@ -502,8 +1081,13 @@ if tk is not None:
             if err is not None:
                 self._done(None, err)
                 return
+            fresh = self.loaded is not val[0]
             self.loaded = val[0]
             self._done(val[1], None)
+            if fresh:                      # appena letto dal file: la mappatura va conservata
+                msg = self.app.autosave_session("pcap", self.path or "")
+                if msg:
+                    self.status.set(self.status.get() + "  ·  " + msg)
 
         def _done(self, res, err):
             if err is not None:

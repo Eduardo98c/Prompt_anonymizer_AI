@@ -72,6 +72,13 @@
 - Possibili sviluppi: elencare i cifrari TLS, riscrivere un pcap anonimizzato, filtri per flusso/porta nel report.
 
 ### Cronologia (dal piu' recente)
+- Fix pcap: `KeyError 'flags'` su pacchetti TCP/UDP/ICMP con intestazione troncata (ora `TCP-trunc`…); ogni pacchetto
+  che fallisce e' saltato e contato tra le anomalie; IP malformati/DHCP troncati tollerati; nel batch un file rotto non
+  ferma gli altri. Provato con fuzzing (troncamenti/byte casuali su pcap e pcapng).
+- Finestra «Cartella»: profilo scelto dalla finestra con schede **File e output / Regole del profilo / Parole / PCAP**
+  (modifiche salvate subito nel profilo, sincronizzate con la finestra principale se e' attivo; `_store`, `_pdata`);
+  colonna **Copertura pcap** + dettaglio alla selezione (pacchetti/byte → dimensione report, `info["cov*"]`).
+- PCAP: sezione «COVERAGE» nel report, scheda «Copertura» in PcapWindow, `PcapResult.coverage`.
 - Anonimizzazione di un'intera cartella con barra di avanzamento e stima dei tempi (pulsante «🗂 Cartella…»); barra
   superiore accorciata per far stare i pulsanti.
 - README per GitHub (utenti) con screenshot; la mappa dei moduli generata passa in `docs/ARCHITECTURE.md`.
@@ -85,3 +92,33 @@
 - PCAP: report testuale, lettore pcap/pcapng, tshark opzionale, CLI `--pcap`.
 - Segnaposto `[NOME_1]`, salvataggio sessione, verifica finale, correzione con un clic, import CSV/TXT.
 - Revisione prima/dopo per file grandi, profili di regole, tema grafico, filtro date, numeri, exe, IP mascherati.
+
+
+## Banco di prova PCAP (audit) — vedi `docs/PCAP_AUDIT.md`
+- `tools/corpus_gen.py` (corpus sintetico con segreti noti) + `tools/pcap_audit.py` (leak / info conservate / expert tshark /
+  coerenza mappa IP). Da rilanciare dopo ogni modifica al codice PCAP: `--fail-on-leak` deve dare 0 leak.
+- Novità collegate nel codice: `learned_pass` (sostituzione ovunque dei valori appresi), `emit_proto_line`/`emit_unknown_text`,
+  `TSHARK_SENS` (campi sensibili tshark per categoria), `_query_value_sensitive`, duplicate-ACK/zero-window/host-sweep,
+  cifrari TLS + JA3, `RE_JOINED_NAME` (nome_cognome), ignore-list rispettata dai valori marcati.
+
+
+## Sessioni, ripristino e Zeek (ultima iterazione)
+- Moduli: `session_store` (libreria `sessioni/`, `session_autosave`, `session_list`, `restore_file/restore_folder`,
+  `session_info`), metadati in `session_dumps(meta=)` (origine solo dentro la parte cifrata), `Faker.merge_state`,
+  `Faker.restore(stats=)`. GUI: `SessionsWindow`, `RestoreWindow`, `App.autosave_session/ensure_session_password`;
+  impostazioni `session_auto`, `session_encrypt` (la password resta solo in memoria).
+- Sessione in chiaro MAI accanto all'output di una cartella (potrebbe essere condivisa): solo se cifrata.
+- Zeek: `pcap_zeek` (`zeek_probe`, `find_zeek`, `run_zeek`, `zeek_pull_image`; native/WSL/Docker, log JSON),
+  `zeek_sections` nel report (valori sensibili marcati per categoria), partito in parallelo al lettore interno.
+  Testato solo con finti `zeek`/`docker` (nessuna installazione reale in ambiente di sviluppo).
+- Prestazioni PCAP grandi: passate accessorie tshark (phs/expert) in parallelo, sui primi `SIDE_PASS_PACKETS`
+  pacchetti e con timeout; stderr di tshark su file (una pipe non letta bloccava il processo); `learned_pass`
+  con regex ad albero (`trie_regex`).
+
+## Unicita' dei falsi e ripristino affidabile
+- Bug trovato: gli IP falsi potevano ripetersi (spazio dei prefissi esaurito, pubblici in sole 2 reti di documentazione) e
+  `reverse` ricordava un solo originale -> con ~1500 IP il 27% veniva ripristinato sbagliato.
+- Ora: `_ip_taken`/`_ip_overflow` (privato resta privato; pubblico in 198.18.0.0/15 poi 100.64.0.0/10), guardia generale in
+  `Faker.fake` (nessun falso uguale a uno gia' dato), `Faker.restore` applica tutti i gruppi di 3000 sul testo di partenza
+  (niente sostituzioni a catena), `Faker.duplicates()` + avviso nella finestra «Ripristina» per sessioni vecchie.
+- Test: `t_ipuniq` (50/1500/20000 IP, 5 file, ripristino identico), `t_folder_rt` (cartella -> anonimizza -> ripristina).

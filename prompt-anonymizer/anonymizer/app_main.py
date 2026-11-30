@@ -4,13 +4,18 @@
 AUTO-GENERATO da split_project.py a partire da prompt_anonymizer.py: NON modificare qui.
 Modifica il file unico e rigenera con:  python split_project.py"""
 
+import os
 import sys
 from .compat import tk
 from .config import default_config, get_profile, load_config
 from .engine import Anonymizer
+from .faker import Faker
 from .pcap_defs import PcapError
 from .pcap_run import pcap_to_text
 from .pcap_tshark import find_tshark
+from .pcap_zeek import zeek_pull_image, zeek_status_text
+from .session import SessionError, session_is_encrypted, session_loads
+from .session_store import SESSION_KINDS, restore_file, restore_folder, session_list
 from .textio import open_text_source, text_blocks
 if tk is not None:
     from .gui_app import App
@@ -20,6 +25,69 @@ def main():
         cfg = load_config() or default_config()
         for n in cfg["profiles"]:
             print(("* " if n == cfg["active_profile"] else "  ") + n)
+        return
+    if "--zeek-status" in sys.argv:
+        print(zeek_status_text("auto", True))
+        return
+    if "--zeek-pull" in sys.argv:
+        ok, msg = zeek_pull_image()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    if "--sessions" in sys.argv:
+        for it in session_list():
+            print(f"{it['created'][:16]}  {it['entries']:>7,} voci  {'cifrata' if it['encrypted'] else 'chiaro '}  "
+                  f"{SESSION_KINDS.get(it['kind'], it['kind'] or '-'):9} {it['path']}")
+        return
+    if "--restore" in sys.argv:
+        # --restore FILE|CARTELLA --session SESSIONE.json [-o OUTPUT] [--no-numbers]
+        args = [a for a in sys.argv[1:] if a != "--restore"]
+        no_num = "--no-numbers" in args
+        args = [a for a in args if a != "--no-numbers"]
+
+        def take(flag):
+            if flag in args:
+                k = args.index(flag)
+                v = args[k + 1] if k + 1 < len(args) else None
+                del args[k:k + 2]
+                return v
+        sess, out_path = take("--session"), take("-o")
+        if not sess or len(args) != 1:
+            print("Uso: --restore FILE|CARTELLA --session SESSIONE.json [-o OUTPUT] [--no-numbers]\n"
+                  "     (password della sessione: variabile PA_SESSION_PASSWORD, altrimenti la chiede)", file=sys.stderr)
+            sys.exit(2)
+        src = args[0]
+        try:
+            with open(sess, "r", encoding="utf-8") as fh:
+                text = fh.read()
+            pw = None
+            if session_is_encrypted(text):
+                pw = os.environ.get("PA_SESSION_PASSWORD") or __import__("getpass").getpass("Password della sessione: ")
+            fk = Faker()
+            fk.import_state(session_loads(text, pw))
+        except (OSError, SessionError, ValueError, TypeError, KeyError) as e:
+            print(f"Sessione non valida: {e}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            if os.path.isdir(src):
+                dst = out_path or src.rstrip("/\\") + "_ripristinato"
+                if os.path.abspath(dst) == os.path.abspath(src):
+                    print("L'output deve essere diverso dalla cartella di origine.", file=sys.stderr)
+                    sys.exit(2)
+                tot = 0
+                for rel, st, info in restore_folder(fk, src, dst, not no_num):
+                    print(f"{st:8} {rel}" + (f"  ({info} valori)" if st == "ok" else f"  ({info})"), file=sys.stderr)
+                    tot += info if st == "ok" else 0
+                print(f"Ripristinati {tot} valori in {dst}", file=sys.stderr)
+            else:
+                if out_path:
+                    n = restore_file(fk, src, out_path, not no_num)
+                    print(f"Ripristinati {n} valori in {out_path}", file=sys.stderr)
+                else:
+                    blocks, _e, _b, _er = open_text_source(src)
+                    sys.stdout.buffer.write(fk.restore("".join(b for b, _f in blocks), not no_num).encode("utf-8", "replace"))
+        except OSError as e:
+            print(f"Errore: {e}", file=sys.stderr)
+            sys.exit(1)
         return
     if "--pcap" in sys.argv:
         # --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]
@@ -31,16 +99,18 @@ def main():
                 v = args[k + 1] if k + 1 < len(args) else None
                 del args[k:k + 2]
                 return v
-        out_path, prof_name, eng = take("-o"), take("--profile"), take("--engine")
+        out_path, prof_name, eng, zeek_mode = take("-o"), take("--profile"), take("--engine"), take("--zeek")
         cfg = load_config() or default_config()
         prof = get_profile(cfg, prof_name)
         if prof is None or not args:
-            print("Uso: --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark]",
-                  file=sys.stderr)
+            print("Uso: --pcap file.pcap [-o out.txt] [--profile NOME] [--engine auto|internal|tshark] "
+                  "[--zeek off|auto|native|wsl|docker]", file=sys.stderr)
             sys.exit(2)
         pc = dict(prof["pcap"])
         if eng:
             pc["engine"] = eng
+        if zeek_mode:
+            pc["zeek"] = zeek_mode
         opts = dict(prof["options"])
         opts["num"] = dict(prof["number_options"])
         exe = find_tshark(cfg.get("tshark_path", ""))

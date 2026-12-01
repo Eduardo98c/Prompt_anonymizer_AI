@@ -27,7 +27,7 @@ if errorlevel 1 ( echo Installazione di PyInstaller fallita. & pause & exit /b 1
 
 echo [3/3] Creo l'eseguibile...
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
-    --paths . --paths . --name PromptAnonymizer --exclude-module spacy prompt_anonymizer_app.py
+    --paths . --name PromptAnonymizer --exclude-module spacy prompt_anonymizer_app.py
 if errorlevel 1 ( echo Build fallita. & pause & exit /b 1 )
 
 echo.

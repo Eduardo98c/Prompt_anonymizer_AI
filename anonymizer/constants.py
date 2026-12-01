@@ -11,7 +11,7 @@ from collections import namedtuple
 # ----------------------------------------------------------------------------
 GROUP = {
     "first": "name", "last": "name", "fullname": "name", "org": "name", "user": "name",
-    "custom": "custom", "email": "contact", "phone": "contact", "address": "contact",
+    "custom": "custom", "id": "id", "email": "contact", "phone": "contact", "address": "contact",
     "city": "contact", "zip": "contact", "ip": "net", "ipmask": "net", "ipv6": "net",
     "mac": "net",
     "host": "net", "secret": "secret", "cf": "id", "piva": "id", "date": "date",

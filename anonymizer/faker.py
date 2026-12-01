@@ -82,7 +82,7 @@ def person_shape(v):
 # ----------------------------------------------------------------------------
 # Generatore di dati falsi (coerente)
 # ----------------------------------------------------------------------------
-LOWER_KEY = {"email", "host", "user"}
+LOWER_KEY = {"email", "host", "user", "id"}
 
 
 # etichette dei segnaposto ([NOME_1], [IP_2]...) per categoria
@@ -91,7 +91,7 @@ PH_LABEL = {
     "ip": "IP", "ipmask": "IP", "ipv6": "IP", "mac": "MAC", "cf": "CF", "piva": "PIVA",
     "iban": "IBAN", "card": "CARTA", "uuid": "UUID", "hash": "HASH", "address": "INDIRIZZO",
     "city": "CITTA", "zip": "CAP", "host": "HOST", "user": "UTENTE", "org": "AZIENDA",
-    "custom": "ENTITA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
+    "custom": "ENTITA", "id": "MATRICOLA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
     "secret": "SEGRETO", "code": "CODICE", "b64": "BLOB", "hexblob": "BLOB",
 }
 
@@ -207,6 +207,11 @@ class Faker:
         key = (cat, orig.lower() if cat in LOWER_KEY else orig)
         if key in self.map:
             return self.map[key]
+        if cat in ("user", "id"):                        # lo stesso valore e' un solo falso, sia come utente sia come matricola
+            alt = self.map.get(("id" if cat == "user" else "user", orig.lower()))
+            if alt is not None:
+                self.map[key] = alt
+                return alt
         if self.placeholders:
             label = "IP" if (cat == "host" and RE_IPV4.fullmatch(orig)) else PH_LABEL.get(cat, cat.upper())
             f = self._ph(label)
@@ -730,6 +735,8 @@ class Faker:
             return f"Azienda_{n[cat]:02d}"
         if cat == "custom":
             return f"ENTITA_{n[cat]:02d}"
+        if cat == "id":                                  # matricola/username: stessa forma, caratteri diversi
+            return self._unique(lambda: self._rand_like(orig))
         if cat == "sqlstr":
             return f"valore_{n[cat]:03d}"
         if cat == "hexblob":

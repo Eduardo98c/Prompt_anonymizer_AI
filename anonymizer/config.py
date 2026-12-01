@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from .constants import DEFAULT_OPTS
+from .local_ai import sanitize_llm
 from .patterns import DEFAULT_NUM, NUM_DECIMALS, NUM_MODES
 from .pcap_defs import PCAP_DEFAULTS, sanitize_pcap
 
@@ -144,6 +145,8 @@ def normalize_config(d):
         cfg["geometry"] = d["geometry"]
     if isinstance(d.get("tshark_path"), str):
         cfg["tshark_path"] = d["tshark_path"][:500]
+    if isinstance(d.get("local_ai"), dict):
+        cfg["local_ai"] = sanitize_llm(d["local_ai"])
     return cfg
 
 

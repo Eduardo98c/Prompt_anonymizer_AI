@@ -102,6 +102,14 @@
   cifrari TLS + JA3, `RE_JOINED_NAME` (nome_cognome), ignore-list rispettata dai valori marcati.
 
 
+## IA locale (opzionale)
+- Modulo `local_ai`: `sanitize_llm`, `llm_check_url` (solo loopback / IP privati con consenso, niente proxy), `llm_models`,
+  `llm_probe`, `llm_chat` (Ollama `/api/chat`, OpenAI-compatibile `/v1/chat/completions`), `llm_scan(text, cfg, mode)`:
+  `find` = testo originale (scarta cio' che i rilevatori coprono gia'), `review` = risultato (scarta i falsi noti); ogni
+  valore deve comparire alla lettera nel blocco. Restituisce `Finding(kind="ia")` per `VerifyDialog` (liste del profilo).
+- GUI: `LocalAIDialog`, `App.ai_scan(mode, text, rerun, parent)`, pulsanti in App e PcapWindow; config `local_ai` nel JSON.
+  Test: `t_llm.py`, `gui_llm.py` (server finto in `fake_llm.py`).
+
 ## Prestazioni / parallelismo
 - `pcap_load`: lettore interno e `run_tshark` in thread paralleli. `run_tshark` -> `pcap_split_plan` (indici dei pacchetti,
   pcap e pcapng) + `_run_tshark_parts` (un tshark per blocco, file temporanei, selezione righe identica alla versione a processo
@@ -145,3 +153,11 @@
   `Faker.fake` (nessun falso uguale a uno gia' dato), `Faker.restore` applica tutti i gruppi di 3000 sul testo di partenza
   (niente sostituzioni a catena), `Faker.duplicates()` + avviso nella finestra «Ripristina» per sessioni vecchie.
 - Test: `t_ipuniq` (50/1500/20000 IP, 5 file, ripristino identico), `t_folder_rt` (cartella -> anonimizza -> ripristina).
+
+
+## Modelli id: (matricole/username)
+- `compile_id_template` (modulo `terms`) -> regex con confini; cache `_ID_TPL_CACHE`; rifiuta modelli generici.
+- `_detect`: riga `id:` -> categoria `id` priorita' custom; `GROUP/LOWER_KEY/PH_LABEL` aggiornati; `_gen` usa `_rand_like`.
+- `fake()`: user e id condividono il falso per lo stesso valore.
+- UI: `IdPatternDialog` (App e PcapWindow), `add_to_list(raw=True)`, `PcapWindow._add(raw=True)`.
+- Test: tests_data/t_idpat.py

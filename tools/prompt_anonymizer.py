@@ -287,7 +287,7 @@ def cf_check(s15):
 # ----------------------------------------------------------------------------
 GROUP = {
     "first": "name", "last": "name", "fullname": "name", "org": "name", "user": "name",
-    "custom": "custom", "email": "contact", "phone": "contact", "address": "contact",
+    "custom": "custom", "id": "id", "email": "contact", "phone": "contact", "address": "contact",
     "city": "contact", "zip": "contact", "ip": "net", "ipmask": "net", "ipv6": "net",
     "mac": "net",
     "host": "net", "secret": "secret", "cf": "id", "piva": "id", "date": "date",
@@ -588,7 +588,7 @@ def person_shape(v):
 # ----------------------------------------------------------------------------
 # Generatore di dati falsi (coerente)
 # ----------------------------------------------------------------------------
-LOWER_KEY = {"email", "host", "user"}
+LOWER_KEY = {"email", "host", "user", "id"}
 
 # etichette dei segnaposto ([NOME_1], [IP_2]...) per categoria
 PH_LABEL = {
@@ -596,7 +596,7 @@ PH_LABEL = {
     "ip": "IP", "ipmask": "IP", "ipv6": "IP", "mac": "MAC", "cf": "CF", "piva": "PIVA",
     "iban": "IBAN", "card": "CARTA", "uuid": "UUID", "hash": "HASH", "address": "INDIRIZZO",
     "city": "CITTA", "zip": "CAP", "host": "HOST", "user": "UTENTE", "org": "AZIENDA",
-    "custom": "ENTITA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
+    "custom": "ENTITA", "id": "MATRICOLA", "sqlstr": "VALORE", "date": "DATA", "time": "ORA", "num": "NUM",
     "secret": "SEGRETO", "code": "CODICE", "b64": "BLOB", "hexblob": "BLOB",
 }
 
@@ -712,6 +712,11 @@ class Faker:
         key = (cat, orig.lower() if cat in LOWER_KEY else orig)
         if key in self.map:
             return self.map[key]
+        if cat in ("user", "id"):                        # lo stesso valore e' un solo falso, sia come utente sia come matricola
+            alt = self.map.get(("id" if cat == "user" else "user", orig.lower()))
+            if alt is not None:
+                self.map[key] = alt
+                return alt
         if self.placeholders:
             label = "IP" if (cat == "host" and RE_IPV4.fullmatch(orig)) else PH_LABEL.get(cat, cat.upper())
             f = self._ph(label)
@@ -1235,6 +1240,8 @@ class Faker:
             return f"Azienda_{n[cat]:02d}"
         if cat == "custom":
             return f"ENTITA_{n[cat]:02d}"
+        if cat == "id":                                  # matricola/username: stessa forma, caratteri diversi
+            return self._unique(lambda: self._rand_like(orig))
         if cat == "sqlstr":
             return f"valore_{n[cat]:03d}"
         if cat == "hexblob":
@@ -1625,7 +1632,71 @@ def find_line(src, needle, start, stop=None, step=2000, tick=None):
 
 
 _TERM_CACHE = {}
-# @module: terms | Termini personalizzati (word:/name:/regex:), import da CSV/TXT, unione di liste
+# @module: terms | Termini personalizzati (word:/name:/regex:/id:), import da CSV/TXT, unione di liste
+
+_ID_CLASSES = {"#": r"[0-9]", "@": r"[A-Za-z]", "*": r"[A-Za-z0-9]", "?": r"\w"}
+_ID_TPL_CACHE = {}
+
+
+def compile_id_template(tpl):
+    """Modello di matricola/username -> (regex compilata, None) oppure (None, messaggio d'errore).
+    Nel modello:  #  una cifra · @  una lettera · *  lettera o cifra · ?  un carattere qualsiasi di parola;
+    dopo un jolly: + = uno o piu', {n} o {n,m} = quantita'. Tutto il resto e' testo letterale (maiuscole indifferenti);
+    \\ davanti a un carattere speciale lo rende letterale.  Esempi:  STCPSS##   xs#+   @@@-#####   AB*{4}"""
+    tpl = (tpl or "").strip()
+    hit = _ID_TPL_CACHE.get(tpl)
+    if hit is not None:
+        return hit
+    out, i, lit, minlen = [], 0, 0, 0
+    err = None
+    while i < len(tpl) and err is None:
+        ch = tpl[i]
+        if ch == "\\" and i + 1 < len(tpl):
+            out.append(re.escape(tpl[i + 1]))
+            lit += 1
+            minlen += 1
+            i += 2
+            continue
+        if ch in _ID_CLASSES:
+            q, i = "", i + 1
+            if i < len(tpl) and tpl[i] == "+":
+                q, i, add = "+", i + 1, 1
+            elif i < len(tpl) and tpl[i] == "{":
+                m = re.match(r"\{(\d{1,3})(?:,(\d{1,3}))?\}", tpl[i:])
+                if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))) or int(m.group(1)) < 1:
+                    err = "quantita' non valida: usa {3} oppure {2,5}"
+                    break
+                q, i, add = m.group(), i + m.end(), int(m.group(1))
+            else:
+                add = 1
+            out.append(_ID_CLASSES[ch] + q)
+            minlen += add
+            continue
+        if ch in "+{}":
+            err = f"«{ch}» va messo dopo un jolly (#, @, *, ?)"
+            break
+        out.append(re.escape(ch))
+        lit += 1
+        minlen += 1
+        i += 1
+    if err is None and not out:
+        err = "modello vuoto"
+    if err is None and lit == 0 and minlen < 4:
+        err = "troppo generico: aggiungi almeno un carattere fisso o chiedi almeno 4 caratteri"
+    if err is None and lit == 0 and "?" in tpl:
+        err = "troppo generico: con «?» serve almeno un carattere fisso"
+    if err is not None:
+        res = (None, err)
+    else:
+        try:
+            res = (re.compile(r"(?<![A-Za-z0-9_])(?:" + "".join(out) + r")(?![A-Za-z0-9_])", re.I), None)
+        except re.error as e:
+            res = (None, str(e))
+    if len(_ID_TPL_CACHE) > 500:
+        _ID_TPL_CACHE.clear()
+    _ID_TPL_CACHE[tpl] = res
+    return res
+
 
 
 def term_patterns(terms, whole=False, batch=500):
@@ -1848,6 +1919,11 @@ class Anonymizer:
                     continue
                 for m in pat.finditer(text):
                     add(m.start(), m.end(), "custom", P["custom"])
+            elif low.startswith("id:"):
+                rx, _err = compile_id_template(line[3:])
+                if rx is not None:
+                    for m in rx.finditer(text):
+                        add(m.start(), m.end(), "id", P["custom"])
             elif low.startswith("word:"):
                 words.append(line[5:].strip())
             elif low.startswith("name:"):
@@ -5658,7 +5734,7 @@ def tshark_valid_fields(exe):
 
 
 # pacchetti sui quali girano le passate accessorie di tshark (gerarchia protocolli, expert): con piu' core si va piu' a fondo
-SIDE_PASS_PACKETS = 300000 if _cpus() < 4 else (600000 if _cpus() < 8 else 1500000)
+SIDE_PASS_PACKETS = 300000 if _cpus() < 4 else 600000
 PARALLEL_MIN_BYTES = 24 * 1024 * 1024           # sotto questa dimensione tshark gira in un solo processo
 SIDE_PASS_TIMEOUT = 240                         # secondi massimi per ciascuna
 
@@ -5833,7 +5909,8 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
         size = os.path.getsize(path)
     except OSError:
         size = 0
-    nparts = min(6, max(1, _cpus() - 1)) if size >= PARALLEL_MIN_BYTES else 1
+    # con Zeek attivo (un altro processo pesante) meno blocchi, per non far litigare i core
+    nparts = min(4 if cfg.get("zeek", "off") != "off" else 6, max(1, _cpus() - 1)) if size >= PARALLEL_MIN_BYTES else 1
     if nparts < 2 or cfg.get("tshark_parallel") is False:
         return _run_tshark_single(exe, path, total, cfg, cancel, progress, notes)
     tmp = None
@@ -6161,14 +6238,26 @@ def _zeek_command(runner, path, tmp, name):
         pw, tw = _win_to_wsl(path), _win_to_wsl(tmp)
         if not pw or not tw:
             return None, tmp, "percorso non raggiungibile da WSL (usa un file su un'unita' locale, es. C:\\)"
-        shcmd = f"cd {q(tw)} && {q(runner.exe)} -C -r {q(pw)} LogAscii::use_json=T"
+        # la lettura da /mnt/c (9p) e' molto lenta: il pcap viene copiato nel disco di WSL, Zeek lavora li' e i log tornano
+        shcmd = (f"w=$(mktemp -d /tmp/pa_zeek_XXXXXX) && cp {q(pw)} \"$w/in.pcap\" && cd \"$w\" && "
+                 f"{q(runner.exe)} -C -r in.pcap LogAscii::use_json=T; cp \"$w\"/*.log {q(tw)}/ 2>/dev/null; "
+                 f"cd /tmp; rm -rf \"$w\"")
         return [shutil.which("wsl") or "wsl", "-e", "sh", "-c", shcmd], tmp, None
+    if _zeek_docker_stdin():
+        # Windows/macOS: il bind mount di una cartella dell'host e' lento (9p/virtiofs); il pcap entra dallo stdin
+        cmd = [runner.exe, "run", "--rm", "-i", "--name", name, "-v", f"{tmp}:/out", "-w", "/out", ZEEK_IMAGE,
+               "sh", "-c", "cat > /tmp/in.pcap && zeek -C -r /tmp/in.pcap LogAscii::use_json=T"]
+        return cmd, tmp, None
     cmd = [runner.exe, "run", "--rm", "--name", name, "-v", f"{os.path.dirname(os.path.abspath(path))}:/data:ro",
            "-v", f"{tmp}:/out", "-w", "/out"]
     if hasattr(os, "getuid"):
         cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
     cmd += [ZEEK_IMAGE, "zeek", "-C", "-r", "/data/" + os.path.basename(path), "LogAscii::use_json=T"]
     return cmd, tmp, None
+
+
+def _zeek_docker_stdin():
+    return os.environ.get("PA_ZEEK_DOCKER_STDIN", "1" if not sys.platform.startswith("linux") else "0") == "1"
 
 
 def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
@@ -6186,9 +6275,15 @@ def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
         kw = {}
         if sys.platform.startswith("win"):
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        fin = None
         try:
+            if runner.kind == "docker" and _zeek_docker_stdin():
+                fin = open(path, "rb")
+                kw["stdin"] = fin
             p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=errf, **kw)
         except OSError as e:
+            if fin:
+                fin.close()
             if notes is not None:
                 notes.append(f"Zeek non eseguito: {e}")
             return None
@@ -6207,6 +6302,8 @@ def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
             if progress:
                 progress(min(0.9, 1 - 1 / (1 + (time.time() - t0) / 120.0)))
             time.sleep(0.3)
+        if fin:
+            fin.close()
         errf.seek(0)
         err = errf.read(3000).decode("utf-8", "replace").strip()
         logs = sorted(f for f in os.listdir(tmp) if f.endswith(".log"))
@@ -6351,6 +6448,11 @@ def pcap_key(path, cfg, tshark):
     return (os.path.abspath(path), sig, cfg["detail"], use_ts, cfg.get("zeek", "off"))
 
 
+def _mmss(sec):
+    sec = int(round(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
 def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
     """Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola."""
     cfg = sanitize_pcap(cfg)
@@ -6368,16 +6470,19 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
     # Zeek e' un processo a parte: parte subito e lavora mentre il lettore interno e tshark fanno il loro
     zbox, zstop = {}, threading.Event()
     zth = None
+    zt0 = time.time()
     if zr is not None:
         def _run_zeek():
             try:
                 zn = []
                 zbox["zk"] = run_zeek(zr, path, cfg, _EitherSet(cancel, zstop), None, zn)
                 zbox["notes"] = zn
+                zbox["dt"] = time.time() - zt0
             except BaseException as e:               # Cancelled o errore: lo rilancia il thread principale
                 zbox["err"] = e
         zth = threading.Thread(target=_run_zeek, daemon=True)
         zth.start()
+    t_start = time.time()
     tot = 0.9 if (use_ts or zr) else 0.85
     # il lettore interno e tshark lavorano insieme: tshark e' un altro processo (e, per le catture grandi, ne lancia piu' d'uno)
     a_w = 0.3 if use_ts else (0.7 if zr else 1.0)
@@ -6394,6 +6499,7 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
                 tsbox["ts"] = run_tshark(use_ts, path, None, cfg, _EitherSet(cancel, zstop),
                                          lambda f: (pb_.__setitem__(0, f), _mix()), tn)
                 tsbox["notes"] = tn
+                tsbox["dt"] = time.time() - t_start
             except BaseException as e:
                 tsbox["err"] = e
         tsth = threading.Thread(target=_run_ts, daemon=True)
@@ -6402,6 +6508,7 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
         ph("Lettura dei pacchetti (lettore interno)" + (" · tshark in parallelo" if use_ts else "") +
            (" · Zeek in parallelo" if zr is not None else ""))
         an = pcap_analyze(path, cfg, cancel, lambda f: (pa_.__setitem__(0, f), _mix()))
+        dt_int = time.time() - t_start
         ts = None
         if tsth is not None:
             ph("tshark: estrazione dei campi dei protocolli" + (" · Zeek in parallelo" if zr is not None else ""))
@@ -6429,6 +6536,13 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
             raise zbox["err"]
         zk = zbox.get("zk")
         notes.extend(zbox.get("notes", []))
+    parts_t = [f"lettore interno {_mmss(dt_int)}"]
+    if "dt" in tsbox:
+        parts_t.append(f"tshark {_mmss(tsbox['dt'])}")
+    if "dt" in zbox:
+        parts_t.append(f"Zeek {_mmss(zbox['dt'])}")
+    if len(parts_t) > 1 or time.time() - t_start > 60:
+        notes.append("Tempi (in parallelo): " + " · ".join(parts_t) + f" · totale {_mmss(time.time() - t_start)}.")
     return PcapLoaded(an, ts, notes, pcap_key(path, cfg, tshark), zk)
 
 
@@ -6730,6 +6844,275 @@ def batch_summary_text(results, skipped_binary, elapsed, src, dst):
     return "\n".join(L) + "\n"
 
 
+# @module: local_ai | IA locale opzionale (Ollama, LM Studio, llama.cpp…): cerca altri dati sensibili e verifica l'output
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LLM_DEFAULTS = {"provider": "ollama", "url": "http://127.0.0.1:11434", "model": "", "chunk": 3000,
+                "timeout": 180, "max_chunks": 60, "allow_lan": False}
+LLM_PROVIDERS = (("ollama", "Ollama"), ("openai", "Compatibile OpenAI (LM Studio, llama.cpp, vLLM…)"))
+LLM_PROBES = (("ollama", "http://127.0.0.1:11434"), ("openai", "http://127.0.0.1:1234"),
+              ("openai", "http://127.0.0.1:8080"), ("openai", "http://127.0.0.1:8000"))
+
+
+class LocalAIError(Exception):
+    pass
+
+
+def sanitize_llm(d):
+    out = dict(LLM_DEFAULTS)
+    if isinstance(d, dict):
+        if d.get("provider") in dict(LLM_PROVIDERS):
+            out["provider"] = d["provider"]
+        for k in ("url", "model"):
+            if isinstance(d.get(k), str):
+                out[k] = d[k].strip()[:300]
+        for k, lo, hi in (("chunk", 500, 12000), ("timeout", 10, 1800), ("max_chunks", 1, 500)):
+            if isinstance(d.get(k), int) and not isinstance(d.get(k), bool):
+                out[k] = max(lo, min(hi, d[k]))
+        if isinstance(d.get("allow_lan"), bool):
+            out["allow_lan"] = d["allow_lan"]
+    return out
+
+
+def llm_check_url(url, allow_lan=False):
+    """Solo IA sul proprio computer (o, se consentito, in rete locale): il testo da anonimizzare non deve mai uscire."""
+    u = urllib.parse.urlsplit(url if "://" in url else "http://" + url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise LocalAIError("indirizzo non valido")
+    host = u.hostname
+    if host.lower() == "localhost":
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise LocalAIError("per sicurezza sono ammessi solo localhost o indirizzi IP locali (non nomi di dominio)")
+    if ip.is_loopback:
+        return
+    if ip.is_private and allow_lan:
+        return
+    raise LocalAIError("indirizzo non locale: " + ("abilita «consenti rete locale» per un server nella tua LAN"
+                                                   if ip.is_private else "il testo non viene mai inviato a server esterni"))
+
+
+def _llm_http(url, cfg, payload=None, timeout=None):
+    llm_check_url(url, cfg.get("allow_lan", False))
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # mai attraverso un proxy
+    try:
+        with opener.open(req, timeout=timeout or cfg.get("timeout", 180)) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")[:200]
+        except OSError:
+            pass
+        raise LocalAIError(f"HTTP {e.code} {body}".strip())
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise LocalAIError(str(getattr(e, "reason", e)))
+
+
+def llm_models(cfg, timeout=4):
+    """Elenco dei modelli del server configurato (solleva LocalAIError se non risponde)."""
+    base = cfg["url"].rstrip("/")
+    if cfg["provider"] == "ollama":
+        d = _llm_http(base + "/api/tags", cfg, timeout=timeout)
+        return [m.get("name", "") for m in d.get("models", []) if m.get("name")]
+    d = _llm_http(base + "/v1/models", cfg, timeout=timeout)
+    return [m.get("id", "") for m in d.get("data", []) if m.get("id")]
+
+
+def llm_probe(timeout=1.2):
+    """Cerca server locali noti: [(provider, url, [modelli])]."""
+    found = []
+    for prov, url in LLM_PROBES:
+        c = sanitize_llm({"provider": prov, "url": url})
+        try:
+            found.append((prov, url, llm_models(c, timeout)))
+        except LocalAIError:
+            continue
+    return found
+
+
+def llm_chat(cfg, system, user):
+    """Una richiesta (temperatura 0, risposta JSON) al modello locale; restituisce il testo della risposta."""
+    base = cfg["url"].rstrip("/")
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if cfg["provider"] == "ollama":
+        d = _llm_http(base + "/api/chat", cfg, {"model": cfg["model"], "messages": msgs, "stream": False,
+                                                "format": "json", "options": {"temperature": 0, "num_ctx": 8192}})
+        return (d.get("message") or {}).get("content", "")
+    body = {"model": cfg["model"], "messages": msgs, "temperature": 0, "response_format": {"type": "json_object"}}
+    try:
+        d = _llm_http(base + "/v1/chat/completions", cfg, body)
+    except LocalAIError as e:
+        if "HTTP 400" not in str(e):
+            raise
+        body.pop("response_format")                  # alcuni server non lo conoscono
+        d = _llm_http(base + "/v1/chat/completions", cfg, body)
+    ch = (d.get("choices") or [{}])[0]
+    return (ch.get("message") or {}).get("content", "")
+
+
+LLM_SYS_FIND = (
+    "Sei un revisore della riservatezza. Ti viene dato un testo tecnico (log, configurazioni, mail, report di rete) "
+    "che sta per essere inviato a un servizio esterno. Elenca i dati che identificano persone, clienti o "
+    "l'organizzazione e che andrebbero nascosti: nomi di persone, nomi di aziende o clienti, nomi di progetti o "
+    "sistemi interni, sedi e indirizzi, identificativi (matricole, codici cliente, ticket), credenziali, chiavi, "
+    "token. NON elencare cose generiche (nomi di protocolli, comandi, software noto, domini pubblici famosi). "
+    "Copia ogni valore ESATTAMENTE come compare nel testo, senza modificarlo. "
+    'Rispondi SOLO con JSON: {"items":[{"text":"...","type":"persona|azienda|luogo|id|segreto|sistema|altro",'
+    '"why":"motivo in 6 parole"}]}. Se non c\'e\' nulla: {"items":[]}.')
+LLM_SYS_REVIEW = (
+    "Sei un revisore della riservatezza. Il testo che ricevi e' GIA' STATO anonimizzato: i nomi, gli IP e gli altri dati "
+    "sostituiti sono volutamente finti ma verosimili e NON vanno segnalati. Segnala solo cio' che sembra un dato reale "
+    "rimasto per errore: nomi di persone o aziende reali, clienti, progetti, sedi, identificativi interni, "
+    "credenziali, chiavi, token, percorsi o host che rivelano l'organizzazione. NON segnalare cose generiche (protocolli, "
+    "comandi, software noto, domini pubblici famosi). Copia ogni valore ESATTAMENTE come compare. "
+    'Rispondi SOLO con JSON: {"items":[{"text":"...","type":"persona|azienda|luogo|id|segreto|sistema|altro",'
+    '"why":"motivo in 6 parole"}]}. Se non c\'e\' nulla: {"items":[]}.')
+
+
+def _llm_parse(raw):
+    """Estrae l'elenco `items` dalla risposta (anche se il modello ha aggiunto testo attorno al JSON)."""
+    if not raw:
+        return []
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        d = json.loads(m.group() if m else raw)
+    except ValueError:
+        return []
+    items = d.get("items") if isinstance(d, dict) else d
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if isinstance(it, str):
+            it = {"text": it}
+        if isinstance(it, dict) and isinstance(it.get("text"), str):
+            out.append((it["text"].strip(), str(it.get("type") or "altro")[:20], str(it.get("why") or "")[:80]))
+    return out
+
+
+def _llm_chunks(text, size, limit):
+    """Blocchi di righe intere di circa `size` caratteri; se sono troppi ne tiene `limit` distribuiti su tutto il testo."""
+    chunks, cur, n = [], [], 0
+    for ln in text.splitlines(True):
+        while len(ln) > size:                         # riga lunghissima: la si spezza
+            if cur:
+                chunks.append("".join(cur))
+                cur, n = [], 0
+            chunks.append(ln[:size])
+            ln = ln[size:]
+        if n + len(ln) > size and cur:
+            chunks.append("".join(cur))
+            cur, n = [], 0
+        cur.append(ln)
+        n += len(ln)
+    if cur:
+        chunks.append("".join(cur))
+    total = len(chunks)
+    if total > limit:
+        step = total / limit
+        chunks = [chunks[int(i * step)] for i in range(limit)]
+    return chunks, total
+
+
+def _interruptible(fn, cancel):
+    """Esegue fn() in un thread e lascia annullare subito (la richiesta in corso viene abbandonata)."""
+    if cancel is None:
+        return fn()
+    box = {}
+
+    def go():
+        try:
+            box["r"] = fn()
+        except BaseException as e:
+            box["e"] = e
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    while th.is_alive():
+        th.join(0.15)
+        if cancel.is_set():
+            raise Cancelled()
+    if "e" in box:
+        raise box["e"]
+    return box.get("r")
+
+
+def llm_preflight(cfg, status=None, cancel=None):
+    """Controlla che il server risponda e che il modello esista, con messaggi chiari."""
+    if status:
+        status("connect", url=cfg["url"], model=cfg["model"])
+    try:
+        models = _interruptible(lambda: llm_models(cfg, 10), cancel)
+    except LocalAIError as e:
+        raise LocalAIError(f"server non raggiungibile ({cfg['url']}): {e}. Avvia Ollama/LM Studio o controlla "
+                           "l'indirizzo nelle impostazioni ⚙.")
+    if models and not any(m == cfg["model"] or m.startswith(cfg["model"] + ":") or cfg["model"].startswith(m + ":")
+                          for m in models):
+        raise LocalAIError(f"il modello «{cfg['model']}» non risulta sul server. Disponibili: "
+                           + ", ".join(models[:8]) + ". Sceglilo nelle impostazioni ⚙.")
+    return models
+
+
+def llm_scan(text, cfg, mode, engine=None, opts=None, progress=None, cancel=None, status=None):
+    """Chiede al modello locale i dati sensibili in `text`.
+    mode='find': testo ORIGINALE, si scartano i valori che i rilevatori gia' trovano;
+    mode='review': testo ANONIMIZZATO, si scartano i falsi generati in questa sessione.
+    Restituisce (lista di Finding(kind='ia'), note). Ogni valore proposto deve comparire davvero nel testo."""
+    cfg = sanitize_llm(cfg)
+    if not cfg["model"]:
+        raise LocalAIError("scegli un modello nelle impostazioni dell'IA locale")
+    llm_preflight(cfg, status, cancel)
+    chunks, total = _llm_chunks(text, cfg["chunk"], cfg["max_chunks"])
+    system = LLM_SYS_FIND if mode == "find" else LLM_SYS_REVIEW
+    covered = set()
+    if mode == "find" and engine is not None and opts is not None:
+        o = dict(opts)
+        o["placeholders"] = False
+        fresh = Anonymizer()
+        fresh._nlp, fresh._spacy_tried = engine._nlp, True
+    else:
+        fresh = None
+    found, notes, base = {}, [], 0
+    for k, chunk in enumerate(chunks):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if fresh is not None:
+            covered = {it.orig.lower() for it in fresh.run(chunk, o, light=True).items}
+        if status:
+            status("chunk", k=k + 1, n=len(chunks), chars=len(chunk), found=len(found), model=cfg["model"])
+        raw = _interruptible(lambda c=chunk: llm_chat(cfg, system, c), cancel)
+        for val, typ, why in _llm_parse(raw):
+            if not (3 <= len(val) <= 120) or "\n" in val or val not in chunk:
+                continue                                 # inventato o riscritto dal modello
+            low = val.lower()
+            if low in covered or (engine is not None and mode == "review" and engine._is_known_fake(val)):
+                continue
+            key = low
+            if key in found:
+                found[key][0] += chunk.count(val)
+                continue
+            pos = chunk.find(val)
+            ls = chunk.rfind("\n", 0, pos) + 1
+            le = chunk.find("\n", pos)
+            ctx = chunk[ls:le if le != -1 else len(chunk)].strip()
+            found[key] = [chunk.count(val), base + chunk.count("\n", 0, pos) + 1, (ctx[:157] + "…") if len(ctx) > 160 else ctx,
+                          typ, val, why]
+        base += chunk.count("\n")
+        if status:
+            status("done", k=k + 1, n=len(chunks), found=len(found), model=cfg["model"])
+        if progress:
+            progress((k + 1) / len(chunks))
+    if total > len(chunks):
+        notes.append(f"Il testo e' lungo: l'IA ha letto {len(chunks)} blocchi su {total} (distribuiti su tutto il testo).")
+    out = [Finding("ia", f[3], f[4], f[0], f[1], (f[5] + " · " if f[5] else "") + f[2]) for f in found.values()]
+    out.sort(key=lambda f: (f.line, f.value))
+    return out, notes
+
+
 # @module: config
 
 
@@ -6831,6 +7214,8 @@ def normalize_config(d):
         cfg["geometry"] = d["geometry"]
     if isinstance(d.get("tshark_path"), str):
         cfg["tshark_path"] = d["tshark_path"][:500]
+    if isinstance(d.get("local_ai"), dict):
+        cfg["local_ai"] = sanitize_llm(d["local_ai"])
     return cfg
 
 
@@ -7311,7 +7696,7 @@ if tk is not None:
 
     class VerifyDialog(tk.Toplevel):
         """Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun."""
-        def __init__(self, master, findings, trunc, notes, can_proceed, proceed_label):
+        def __init__(self, master, findings, trunc, notes, can_proceed, proceed_label, head=None, intro=None):
             super().__init__(master)
             self.app, self.findings, self.result, self.added = master, list(findings), "cancel", False
             self.title("Verifica finale del risultato")
@@ -7320,13 +7705,13 @@ if tk is not None:
             self.configure(bg=THEME["bg"])
             gradient_strip(self, 3).pack(fill="x")
             n = len(findings)
-            head = (f"⚠ {n}{'+' if trunc else ''} elementi sospetti nel risultato: controllali prima di "
-                    "incollarlo in un'AI esterna.")
+            head = head or (f"⚠ {n}{'+' if trunc else ''} elementi sospetti nel risultato: controllali prima di "
+                            "incollarlo in un'AI esterna.")
             ttk.Label(self, text=head, style="Title.TLabel", wraplength=900).pack(anchor="w", padx=12, pady=(10, 2))
             ttk.Label(self, style="Muted.TLabel", wraplength=900, justify="left", text=(
-                "«Sospetto» = un rilevatore trova ancora un dato che non e' un falso generato · "
-                "«Originale rimasto» = un valore gia' sostituito altrove compare ancora uguale. "
-                "Seleziona le righe e scegli cosa fare: le liste del profilo attivo vengono aggiornate."
+                (intro or "«Sospetto» = un rilevatore trova ancora un dato che non e' un falso generato · "
+                 "«Originale rimasto» = un valore gia' sostituito altrove compare ancora uguale. "
+                 "Seleziona le righe e scegli cosa fare: le liste del profilo attivo vengono aggiornate.")
                 + ("".join("\n" + x for x in notes)))).pack(anchor="w", padx=12)
             fr = ttk.Frame(self, padding=(12, 8))
             fr.pack(fill="both", expand=True)
@@ -7358,8 +7743,10 @@ if tk is not None:
                            command=self._proceed).pack(side="right", padx=6)
             self._rows = {}
             for f in self.findings:
-                lab = ("Originale rimasto" if f.kind == "residuo" else "Sospetto")
-                cat = "—" if f.kind == "residuo" else GROUP_LABEL.get(GROUP.get(f.cat, "code"), f.cat)
+                lab = ("Originale rimasto" if f.kind == "residuo" else
+                       "IA locale" if f.kind == "ia" else "Sospetto")
+                cat = ("—" if f.kind == "residuo" else f.cat if f.kind == "ia" else
+                       GROUP_LABEL.get(GROUP.get(f.cat, "code"), f.cat))
                 iid = self.tree.insert("", "end", values=(lab, cat, f.value, f.count, f.line))
                 self._rows[iid] = f
             self.tree.bind("<<TreeviewSelect>>", self._sel)
@@ -7402,6 +7789,256 @@ if tk is not None:
         def _proceed(self):
             self.result = "proceed"
             self.destroy()
+
+
+    class AIProgress(tk.Toplevel):
+        """Finestrella «IA locale al lavoro»: fase, blocco, tempo trascorso, dati trovati, Annulla."""
+        SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+        def __init__(self, master, title, cancel_cb, status_var=None):
+            super().__init__(master)
+            self.status_var = status_var
+            self.title(title)
+            self.transient(master)
+            self.geometry("560x230")
+            self.configure(bg=THEME["bg"])
+            gradient_strip(self, 3).pack(fill="x")
+            self.state, self.t0, self.i, self.cancel_cb = {"phase": "connect"}, time.time(), 0, cancel_cb
+            self.head = tk.StringVar()
+            self.sub = tk.StringVar()
+            ttk.Label(self, textvariable=self.head, style="Title.TLabel", wraplength=520, justify="left").pack(
+                anchor="w", padx=14, pady=(12, 2))
+            ttk.Label(self, textvariable=self.sub, wraplength=520, justify="left").pack(anchor="w", padx=14)
+            self.bar = ttk.Progressbar(self, mode="determinate", maximum=100)
+            self.bar.pack(fill="x", padx=14, pady=10)
+            ttk.Label(self, style="Muted.TLabel", wraplength=520, justify="left", text=(
+                "Con un modello locale ogni blocco puo' richiedere da pochi secondi a qualche minuto (il primo e' il piu' "
+                "lento: il modello viene caricato in memoria). Non e' bloccato: il contatore del tempo continua.")).pack(
+                anchor="w", padx=14)
+            ttk.Button(self, text="Annulla", command=self._cancel).pack(side="bottom", anchor="e", padx=14, pady=10)
+            self.protocol("WM_DELETE_WINDOW", self._cancel)
+            self._tick()
+
+        def set(self, phase, **kw):                      # chiamata dal thread di lavoro: solo dati, niente widget
+            self.state = dict(kw, phase=phase)
+
+        def _cancel(self):
+            self.head.set("Annullo…")
+            self.cancel_cb()
+
+        def _tick(self):
+            if not self.winfo_exists():
+                return
+            st = self.state
+            el = int(time.time() - self.t0)
+            spin = self.SPIN[self.i % len(self.SPIN)]
+            self.i += 1
+            if st["phase"] == "connect":
+                self.head.set(f"{spin} Collegamento al server locale…")
+                self.sub.set(f"{st.get('url', '')}  ·  controllo che il modello «{st.get('model', '')}» sia disponibile")
+                self.bar["value"] = 0
+            else:
+                k, n = st.get("k", 1), st.get("n", 1)
+                if st["phase"] == "chunk":
+                    self.head.set(f"{spin} Il modello legge il blocco {k} di {n}…")
+                    self.bar["value"] = 100 * (k - 1) / n
+                else:
+                    self.head.set(f"{spin} Blocco {k} di {n} completato")
+                    self.bar["value"] = 100 * k / n
+                extra = f" · {st['chars']:,} caratteri inviati" if st["phase"] == "chunk" else ""
+                self.sub.set(f"Modello {st.get('model', '')}{extra}  ·  dati trovati finora: {st.get('found', 0)}")
+            self.sub.set(self.sub.get() + f"  ·  trascorso {el // 60}:{el % 60:02d}")
+            if self.status_var is not None:
+                self.status_var.set("🤖 " + self.head.get() + "  " + self.sub.get())
+            self.after(250, self._tick)
+
+
+    class LocalAIDialog(tk.Toplevel):
+        """Impostazioni dell'IA locale (opzionale): server, modello, prova di connessione."""
+        def __init__(self, master):
+            super().__init__(master)
+            self.app = master
+            c = master.llm_cfg
+            self.title("IA locale (opzionale)")
+            self.transient(master)
+            self.geometry("640x470")
+            self.configure(bg=THEME["bg"])
+            gradient_strip(self, 3).pack(fill="x")
+            ttk.Label(self, text="IA locale", style="Title.TLabel").pack(anchor="w", padx=12, pady=(10, 0))
+            ttk.Label(self, style="Muted.TLabel", wraplength=600, justify="left", text=(
+                "Usa un modello che gira sul tuo computer (Ollama, LM Studio, llama.cpp…) per due controlli in piu': "
+                "«cerca altri dati» (prima di anonimizzare) e «verifica con IA» (sul risultato). "
+                "Il testo va SOLO al server che indichi qui: per sicurezza sono ammessi solo localhost e indirizzi "
+                "locali, mai server su Internet, e le richieste non passano da proxy. Nulla parte se non premi i pulsanti. "
+                "I modelli piccoli sbagliano: ogni proposta va controllata, e un valore viene considerato solo se compare "
+                "davvero nel testo.")).pack(anchor="w", padx=12, pady=(0, 6))
+            fr = ttk.Frame(self, padding=(12, 4))
+            fr.pack(fill="x")
+            self.prov = tk.StringVar(value=dict(LLM_PROVIDERS)[c["provider"]])
+            self.url = tk.StringVar(value=c["url"])
+            self.model = tk.StringVar(value=c["model"])
+            self.lan = tk.BooleanVar(value=c["allow_lan"])
+            self.chunk = tk.IntVar(value=c["chunk"])
+            self.maxc = tk.IntVar(value=c["max_chunks"])
+            rows = (("Tipo di server", ttk.Combobox(fr, state="readonly", textvariable=self.prov,
+                                                    values=[x[1] for x in LLM_PROVIDERS])),
+                    ("Indirizzo", ttk.Entry(fr, textvariable=self.url)))
+            for i, (lab, w) in enumerate(rows):
+                ttk.Label(fr, text=lab).grid(row=i, column=0, sticky="w", pady=3)
+                w.grid(row=i, column=1, sticky="ew", padx=6, pady=3)
+            self.model_box = ttk.Combobox(fr, textvariable=self.model)
+            ttk.Label(fr, text="Modello").grid(row=2, column=0, sticky="w", pady=3)
+            self.model_box.grid(row=2, column=1, sticky="ew", padx=6, pady=3)
+            fr.columnconfigure(1, weight=1)
+            bf = ttk.Frame(self, padding=(12, 2))
+            bf.pack(fill="x")
+            ttk.Button(bf, text="🔎 Rileva server locali", command=self._detect).pack(side="left")
+            ttk.Button(bf, text="↻ Elenca modelli / prova", command=self._test).pack(side="left", padx=6)
+            ttk.Checkbutton(self, text="Consenti un server nella mia rete locale (indirizzo IP privato)",
+                            variable=self.lan).pack(anchor="w", padx=12, pady=(6, 0))
+            sf = ttk.Frame(self, padding=(12, 4))
+            sf.pack(fill="x")
+            ttk.Label(sf, text="Caratteri per richiesta").pack(side="left")
+            ttk.Spinbox(sf, from_=500, to=12000, increment=500, width=7, textvariable=self.chunk).pack(side="left", padx=6)
+            ttk.Label(sf, text="Richieste al massimo").pack(side="left", padx=(12, 0))
+            ttk.Spinbox(sf, from_=1, to=500, width=5, textvariable=self.maxc).pack(side="left", padx=6)
+            self.msg = tk.StringVar()
+            ttk.Label(self, textvariable=self.msg, style="Muted.TLabel", wraplength=600, justify="left").pack(
+                anchor="w", padx=12, pady=6)
+            ef = ttk.Frame(self, padding=(12, 6))
+            ef.pack(fill="x", side="bottom")
+            ttk.Button(ef, text="Annulla", command=self.destroy).pack(side="right")
+            ttk.Button(ef, text="Salva", style="Accent.TButton", command=self._save).pack(side="right", padx=6)
+            self.bind("<Escape>", lambda e: self.destroy())
+
+        def _cfg(self):
+            prov = next((k for k, v in LLM_PROVIDERS if v == self.prov.get()), "ollama")
+            return sanitize_llm({"provider": prov, "url": self.url.get(), "model": self.model.get(),
+                                 "allow_lan": self.lan.get(), "chunk": self._int(self.chunk, 3000),
+                                 "max_chunks": self._int(self.maxc, 60)})
+
+        @staticmethod
+        def _int(var, dv):
+            try:
+                return int(var.get())
+            except (tk.TclError, ValueError):
+                return dv
+
+        def _detect(self):
+            self.msg.set("Cerco server locali…")
+            self.update_idletasks()
+            found = llm_probe()
+            if not found:
+                self.msg.set("Nessun server locale trovato (provati Ollama 11434, LM Studio 1234, llama.cpp 8080). "
+                             "Avvia il server e riprova, oppure inserisci l'indirizzo a mano.")
+                return
+            prov, url, models = found[0]
+            self.prov.set(dict(LLM_PROVIDERS)[prov])
+            self.url.set(url)
+            self.model_box["values"] = models
+            if models and not self.model.get():
+                self.model.set(models[0])
+            self.msg.set(f"Trovato: {url} ({len(models)} modelli).")
+
+        def _test(self):
+            c = self._cfg()
+            try:
+                models = llm_models(c, 6)
+            except LocalAIError as e:
+                self.msg.set(f"Il server non risponde: {e}")
+                return
+            self.model_box["values"] = models
+            if models and not self.model.get():
+                self.model.set(models[0])
+            self.msg.set(f"Connessione riuscita: {len(models)} modelli disponibili." if models else
+                         "Connesso, ma non risultano modelli installati.")
+
+        def _save(self):
+            c = self._cfg()
+            try:
+                llm_check_url(c["url"], c["allow_lan"])
+            except LocalAIError as e:
+                self.msg.set(f"Indirizzo non ammesso: {e}")
+                return
+            self.app.llm_cfg = c
+            self.app._write_config()
+            self.app.status.set("Impostazioni dell'IA locale salvate.")
+            self.destroy()
+
+
+    class IdPatternDialog(tk.Toplevel):
+        """Crea un modello di matricola/username (id:...) con prova dal vivo; add_cb(riga) lo aggiunge al profilo."""
+        EXAMPLES = ("STCPSS##", "xs#+", "@@@-#####", "U#{6}", "mc.@@@@@+")
+
+        def __init__(self, master, add_cb, sample=""):
+            super().__init__(master)
+            self.add_cb = add_cb
+            mono = (getattr(master, "_mono", None) or master.app._mono)()
+            self.title("Modello di matricola / username")
+            self.transient(master)
+            self.geometry("680x560")
+            self.configure(bg=THEME["bg"])
+            ttk.Label(self, text="Modello di matricola / username", style="Title.TLabel").pack(anchor="w", padx=12, pady=(10, 0))
+            ttk.Label(self, style="Muted.TLabel", wraplength=640, justify="left", text=(
+                "Descrivi la FORMA dei tuoi identificativi: «#» = una cifra · «@» = una lettera · «*» = lettera o cifra · "
+                "«?» = un carattere qualsiasi; dopo un simbolo «+» = uno o piu', «{4}» o «{2,5}» = quantita'. "
+                "Il resto e' testo fisso (maiuscole indifferenti). Ogni valore trovato viene sostituito da uno "
+                "della stessa forma con caratteri diversi (STCPSS01 → KQWMRT58), sempre lo stesso per lo stesso "
+                "valore, e si ripristina. Vale per testo, cartelle e PCAP.")).pack(anchor="w", padx=12, pady=(0, 6))
+            fr = ttk.Frame(self, padding=(12, 2))
+            fr.pack(fill="x")
+            ttk.Label(fr, text="Modello").pack(side="left")
+            self.tpl = tk.StringVar()
+            en = ttk.Entry(fr, textvariable=self.tpl, font=mono)
+            en.pack(side="left", fill="x", expand=True, padx=6)
+            ttk.Button(fr, text="➕ Aggiungi al profilo", command=self._add).pack(side="left")
+            ex = ttk.Frame(self, padding=(12, 2))
+            ex.pack(fill="x")
+            ttk.Label(ex, text="Esempi:", style="Muted.TLabel").pack(side="left")
+            for t in self.EXAMPLES:
+                ttk.Button(ex, text=t, command=lambda t=t: self.tpl.set(t)).pack(side="left", padx=3)
+            self.err = tk.StringVar()
+            ttk.Label(self, textvariable=self.err, foreground="#b00020", wraplength=640).pack(anchor="w", padx=12)
+            ttk.Label(self, text="Prova (incolla un testo con alcune matricole reali):").pack(anchor="w", padx=12, pady=(6, 0))
+            self.txt = ScrolledText(self, height=10, font=mono, wrap="word")
+            self.txt.pack(fill="both", expand=True, padx=12, pady=4)
+            self.txt.tag_configure("hit", background="#ffcfe8")
+            self.txt.insert("1.0", sample or "utente STCPSS01 ha aperto il ticket\nlogin=xs4521 da 10.0.0.5, poi STCPSS47\n"
+                                              "badge ABC-12345 (non e' una matricola: STCPSS1)\n")
+            self.res = tk.StringVar()
+            ttk.Label(self, textvariable=self.res, style="Muted.TLabel", wraplength=640, justify="left").pack(anchor="w", padx=12)
+            ttk.Button(self, text="Chiudi", command=self.destroy).pack(side="bottom", anchor="e", padx=12, pady=8)
+            self.tpl.trace_add("write", lambda *_: self._preview())
+            self.txt.bind("<KeyRelease>", lambda e: self._preview())
+            self.bind("<Escape>", lambda e: self.destroy())
+            self.tpl.set("STCPSS##")
+            en.focus_set()
+
+        def _preview(self):
+            self.txt.tag_remove("hit", "1.0", "end")
+            rx, err = compile_id_template(self.tpl.get())
+            self.err.set(("⚠ " + err) if err and self.tpl.get().strip() else "")
+            if rx is None:
+                self.res.set("")
+                return
+            text = self.txt.get("1.0", "end-1c")
+            fk, shown, n = Faker(), [], 0
+            for m in rx.finditer(text):
+                n += 1
+                self.txt.tag_add("hit", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+                if len(shown) < 4 and m.group() not in [a for a, _b in shown]:
+                    shown.append((m.group(), fk.fake("id", m.group())))
+            self.res.set(f"{n} valori trovati nel testo di prova" +
+                         (" — es.: " + ", ".join(f"{a} → {b}" for a, b in shown) if shown else "."))
+
+        def _add(self):
+            tpl = self.tpl.get().strip()
+            rx, err = compile_id_template(tpl)
+            if rx is None:
+                self.err.set("⚠ " + (err or "modello non valido"))
+                return
+            self.add_cb("id:" + tpl)
+            self.res.set(f"Aggiunto «id:{tpl}» al profilo. Puoi aggiungerne altri.")
 
 
     class ImportListDialog(tk.Toplevel):
@@ -8080,6 +8717,8 @@ if tk is not None:
             ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
+            ttk.Button(bar, text="🤖 Cerca con IA", command=self.ai_find).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🤖 Verifica con IA", command=self.ai_review).pack(side="left", padx=6)
             ttk.Button(bar, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left", padx=(6, 0))
             ttk.Button(bar, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
             self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
@@ -8397,7 +9036,7 @@ if tk is not None:
             d = self._prof_data()
             for kind, key, title, hint in (
                     ("custom", "custom_terms", "Parole da sostituire SEMPRE",
-                     "una per riga · «word:», «name:», «regex:» come nella finestra principale"),
+                     "una per riga · «word:», «name:», «id:» (matricole), «regex:» come nella finestra principale"),
                     ("ignore", "ignore_values", "Valori da NON toccare MAI",
                      "uno per riga (es. un host o un IP di test)")):
                 lf = ttk.LabelFrame(parent, text=title, padding=6)
@@ -8408,6 +9047,10 @@ if tk is not None:
                 t.pack(fill="both", expand=True)
                 t.bind("<KeyRelease>", lambda e, k=kind: self._list_edited(k))
                 self.list_w[kind] = t
+                if kind == "custom":
+                    ttk.Button(lf, text="🆔 Modello matricola…",
+                               command=lambda: IdPatternDialog(self, lambda line: self._add("custom", line, raw=True))
+                               ).pack(anchor="w", pady=(4, 0))
             ttk.Label(parent, style="Muted.TLabel", wraplength=330, justify="left", text=(
                 "Liste del profilo scelto qui sopra. Tasto destro su un dato evidenziato nei pannelli per "
                 "aggiungerlo.")).pack(anchor="w")
@@ -8514,12 +9157,12 @@ if tk is not None:
                 m.grab_release()
             return "break"
 
-        def _add(self, kind, val):
+        def _add(self, kind, val, raw=False):
             vals = [v.strip() for v in [val] if v and v.strip() and "\n" not in v]
             if not vals:
                 return
             key = "ignore_values" if kind == "ignore" else "custom_terms"
-            lines = vals if kind == "ignore" else format_terms(vals, "word")
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
             txt, added, _dup = merge_lines(self._prof_data()[key], lines)
             if added:
                 self._set_list(kind, txt)
@@ -8749,8 +9392,13 @@ if tk is not None:
             self._show_cov(res)
             self.app._refresh_map()
             n = sum(res.counts.values())
-            self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti." +
-                            "".join("  · " + x for x in res.notes))
+            kb = len(res.text.encode("utf-8")) / 1024
+            size = f"{kb / 1024:.1f} MB" if kb >= 1024 else f"{kb:.0f} KB"
+            tok = len(res.text) // 4
+            warn = ("  ⚠ troppo lungo per molte AI: usa un livello di dettaglio piu' basso"
+                    if tok > 150000 else "")
+            self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti · report {size} "
+                            f"(~{tok // 1000}k token){warn}." + "".join("  · " + x for x in res.notes))
 
         def _highlight(self, res):
             app = self.app
@@ -8798,6 +9446,18 @@ if tk is not None:
                     self.status.set(f"Salvato: {p}")
                 except OSError as e:
                     messagebox.showerror("Errore", str(e), parent=self)
+
+        def ai_find(self):
+            if self.result is None:
+                self.status.set("Avvia prima l'analisi del pcap.")
+                return
+            self.app.ai_scan("find", self.result.original, lambda: self.regenerate(), self)
+
+        def ai_review(self):
+            if self.result is None:
+                self.status.set("Avvia prima l'analisi del pcap.")
+                return
+            self.app.ai_scan("review", self._text(), lambda: self.regenerate(), self)
 
         def verify(self):
             t = self._text()
@@ -9001,7 +9661,7 @@ if tk is not None:
 
         def _build_words_tab(self, parent):
             self.list_w = {}
-            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / regex:)"),
+            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / id: / regex:)"),
                                                  ("ignore", "Valori da NON toccare MAI"))):
                 lf = ttk.LabelFrame(parent, text=title, padding=4)
                 lf.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
@@ -9422,6 +10082,9 @@ if tk is not None:
             ttk.Button(bar, text="Salva…", command=self.save_out).pack(side="left")
             ttk.Button(bar, text="🔍 Revisione", command=self.open_review).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify_now).pack(side="left")
+            ttk.Button(bar, text="🤖 Cerca con IA", command=lambda: self.ai_scan("find")).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🤖 Verifica con IA", command=lambda: self.ai_scan("review")).pack(side="left", padx=6)
+            ttk.Button(bar, text="⚙", width=3, command=self.open_llm_settings).pack(side="left")
             ttk.Button(bar, text="📡 PCAP…", command=self.open_pcap).pack(side="left", padx=6)
             ttk.Button(bar, text="🗂 Cartella…", command=self.open_batch).pack(side="left")
             ttk.Button(bar, text="Pulisci", command=self.clear).pack(side="left", padx=(0, 6))
@@ -9492,9 +10155,12 @@ if tk is not None:
             ttk.Checkbutton(lf, text="Verifica il risultato prima di copiare/salvare",
                             variable=self.verify_on).pack(anchor="w")
             cf = ttk.LabelFrame(tab_c, text="Termini sempre da sostituire\n(uno per riga · word:… parola intera · "
-                                            "name:… nome persona · regex:…)", padding=4)
+                                            "name:… nome persona · id:… matricola · regex:…)", padding=4)
             cf.pack(fill="both", expand=True, pady=(6, 0))
-            ttk.Button(cf, text="📥 Importa elenco (CSV/TXT)…", command=self.import_list).pack(anchor="w", pady=(0, 4))
+            bf = ttk.Frame(cf)
+            bf.pack(anchor="w", pady=(0, 4))
+            ttk.Button(bf, text="📥 Importa elenco…", command=self.import_list).pack(side="left")
+            ttk.Button(bf, text="🆔 Modello matricola…", command=self.open_id_pattern).pack(side="left", padx=4)
             self.custom = tk.Text(cf, height=5, width=32, font=self._mono())
             self.custom.pack(fill="both", expand=True)
             igf = ttk.LabelFrame(tab_c, text="Valori da NON toccare (uno per riga)", padding=4)
@@ -9719,7 +10385,7 @@ if tk is not None:
                 self.after(50, self.anonymize)      # applico subito la correzione
 
         # -- liste del profilo: «non sostituire mai» / «sostituisci sempre» / import ----
-        def add_to_list(self, kind, values, quiet=False):
+        def add_to_list(self, kind, values, quiet=False, raw=False):
             """Aggiunge valori alla lista (kind: 'ignore' | 'custom') del profilo attivo e salva.
             Restituisce quanti ne ha aggiunti."""
             vals = [v.strip() for v in values if v and v.strip() and "\n" not in v]
@@ -9727,7 +10393,7 @@ if tk is not None:
                 self.status.set("Valore non aggiungibile (vuoto o su piu' righe).")
                 return 0
             widget = self.ignore if kind == "ignore" else self.custom
-            lines = vals if kind == "ignore" else format_terms(vals, "word")
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
             txt, added, dup = merge_lines(widget.get("1.0", "end-1c"), lines)
             if added:
                 widget.delete("1.0", "end")
@@ -9749,6 +10415,9 @@ if tk is not None:
             prof["ignore_values"] = self.ignore.get("1.0", "end-1c")
             self._write_config()
             self._update_dirty_label()
+
+        def open_id_pattern(self):
+            IdPatternDialog(self, lambda line: self.add_to_list("custom", [line], raw=True))
 
         def import_list(self):
             path = filedialog.askopenfilename(
@@ -9843,7 +10512,7 @@ if tk is not None:
                     "verify_before_copy": self.verify_on.get(),
                     "session_auto": self.sess_auto.get(), "session_encrypt": self.sess_encrypt.get(),
                     "autosave": self.autosave.get(), "geometry": self.geometry(),
-                    "tshark_path": self.tshark_path}
+                    "tshark_path": self.tshark_path, "local_ai": self.llm_cfg}
 
         def _write_config(self, quiet=True):
             try:
@@ -9858,6 +10527,7 @@ if tk is not None:
             cfg = cfg or default_config()
             self.profiles, self.active = cfg["profiles"], cfg["active_profile"]
             self.tshark_path = cfg.get("tshark_path", "")
+            self.llm_cfg = sanitize_llm(cfg.get("local_ai"))
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
                              (self.verify_on, "verify_before_copy"), (self.sess_auto, "session_auto"),
@@ -10530,6 +11200,73 @@ if tk is not None:
                     self.status.set("Liste aggiornate: riesegui l'anonimizzazione del file.")
             else:
                 self.status.set(f"Verifica: {len(findings)} elementi sospetti nel risultato.")
+
+        def open_llm_settings(self):
+            LocalAIDialog(self)
+
+        def ai_scan(self, mode, text=None, rerun=None, parent=None):
+            """IA locale (opzionale). mode 'find': cerca altri dati nel testo ORIGINALE; 'review': controlla il RISULTATO.
+            Le proposte si vedono in una finestra: l'utente sceglie cosa aggiungere alle liste del profilo."""
+            if self.busy:
+                self.status.set("Elaborazione gia' in corso… attendi oppure premi Annulla.")
+                return
+            c = sanitize_llm(self.llm_cfg)
+            if not c["model"]:
+                if messagebox.askyesno("IA locale", "L'IA locale non e' ancora configurata.\nVuoi impostarla ora?",
+                                       parent=parent or self):
+                    self.open_llm_settings()
+                return
+            if text is None:
+                text = self.inp.get("1.0", "end-1c") if mode == "find" else self._out_text()
+            if not text.strip():
+                self.status.set("Niente da controllare: " + ("scrivi o incolla un testo." if mode == "find"
+                                                              else "anonimizza prima un testo."))
+                return
+            opts, _custom, _ign, _ = self._job_params()
+            label = "L'IA locale cerca altri dati" if mode == "find" else "L'IA locale verifica il risultato"
+
+            win = AIProgress(parent or self, "IA locale: " + ("ricerca di altri dati" if mode == "find" else "verifica"),
+                             lambda: self.cancel_ev.set(), self.status)
+
+            def report(phase, **kw):
+                win.set(phase, **kw)                      # solo dati: la finestra li legge dal thread della GUI
+
+            def func(progress, cancel):
+                return llm_scan(text, c, mode, self.engine, opts, progress, cancel, report)
+
+            def finish(res, err):
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+                if err is not None:
+                    if isinstance(err, Cancelled):
+                        self.status.set("IA locale: annullato.")
+                    else:
+                        self.status.set(f"IA locale: {err}")
+                        messagebox.showerror("IA locale", f"{err}", parent=parent or self)
+                    return
+                findings, notes = res
+                if not findings:
+                    self.status.set("🤖 IA locale: nessun dato da segnalare." + ("  " + " ".join(notes) if notes else ""))
+                    return
+                if mode == "find":
+                    head = f"🤖 L'IA locale propone {len(findings)} dati da censurare."
+                    intro = ("Sono valori che i rilevatori automatici non hanno trovato. Controlla: i modelli piccoli "
+                             "sbagliano. «Sostituisci sempre» li aggiunge ai termini del profilo; poi rianonimizza.")
+                else:
+                    head = f"🤖 L'IA locale segnala {len(findings)} possibili dati rimasti nel risultato."
+                    intro = ("Possibili dati reali rimasti (i falsi generati sono gia' esclusi). Controlla: puo' sbagliare. "
+                             "«Sostituisci sempre» li aggiunge ai termini del profilo; poi rianonimizza.")
+                dlg = VerifyDialog(parent or self, findings, False, notes, False, "", head, intro)
+                dlg.app = self
+                (parent or self).wait_window(dlg)
+                if dlg.result == "rerun":
+                    if rerun:
+                        rerun()
+                    else:
+                        self.after(50, self.anonymize)
+            self._run_task(label, func, finish, determinate=True)
 
         def _show_verify(self, findings, trunc, notes, can_proceed, label):
             dlg = VerifyDialog(self, findings, trunc, notes, can_proceed, label)

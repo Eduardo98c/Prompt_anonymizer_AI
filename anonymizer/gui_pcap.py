@@ -28,6 +28,7 @@ from .session_store import SESSION_KINDS, restore_file, restore_folder, session_
 from .terms import format_terms, merge_lines
 from .textio import Cancelled, open_text_source, text_blocks
 if tk is not None:
+    from .gui_dialogs import IdPatternDialog
     from .gui_theme import gradient_strip
 
 if tk is not None:
@@ -601,6 +602,8 @@ if tk is not None:
             ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
             ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
+            ttk.Button(bar, text="🤖 Cerca con IA", command=self.ai_find).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🤖 Verifica con IA", command=self.ai_review).pack(side="left", padx=6)
             ttk.Button(bar, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left", padx=(6, 0))
             ttk.Button(bar, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
             self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
@@ -918,7 +921,7 @@ if tk is not None:
             d = self._prof_data()
             for kind, key, title, hint in (
                     ("custom", "custom_terms", "Parole da sostituire SEMPRE",
-                     "una per riga · «word:», «name:», «regex:» come nella finestra principale"),
+                     "una per riga · «word:», «name:», «id:» (matricole), «regex:» come nella finestra principale"),
                     ("ignore", "ignore_values", "Valori da NON toccare MAI",
                      "uno per riga (es. un host o un IP di test)")):
                 lf = ttk.LabelFrame(parent, text=title, padding=6)
@@ -929,6 +932,10 @@ if tk is not None:
                 t.pack(fill="both", expand=True)
                 t.bind("<KeyRelease>", lambda e, k=kind: self._list_edited(k))
                 self.list_w[kind] = t
+                if kind == "custom":
+                    ttk.Button(lf, text="🆔 Modello matricola…",
+                               command=lambda: IdPatternDialog(self, lambda line: self._add("custom", line, raw=True))
+                               ).pack(anchor="w", pady=(4, 0))
             ttk.Label(parent, style="Muted.TLabel", wraplength=330, justify="left", text=(
                 "Liste del profilo scelto qui sopra. Tasto destro su un dato evidenziato nei pannelli per "
                 "aggiungerlo.")).pack(anchor="w")
@@ -1035,12 +1042,12 @@ if tk is not None:
                 m.grab_release()
             return "break"
 
-        def _add(self, kind, val):
+        def _add(self, kind, val, raw=False):
             vals = [v.strip() for v in [val] if v and v.strip() and "\n" not in v]
             if not vals:
                 return
             key = "ignore_values" if kind == "ignore" else "custom_terms"
-            lines = vals if kind == "ignore" else format_terms(vals, "word")
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
             txt, added, _dup = merge_lines(self._prof_data()[key], lines)
             if added:
                 self._set_list(kind, txt)
@@ -1270,8 +1277,13 @@ if tk is not None:
             self._show_cov(res)
             self.app._refresh_map()
             n = sum(res.counts.values())
-            self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti." +
-                            "".join("  · " + x for x in res.notes))
+            kb = len(res.text.encode("utf-8")) / 1024
+            size = f"{kb / 1024:.1f} MB" if kb >= 1024 else f"{kb:.0f} KB"
+            tok = len(res.text) // 4
+            warn = ("  ⚠ troppo lungo per molte AI: usa un livello di dettaglio piu' basso"
+                    if tok > 150000 else "")
+            self.status.set(f"{res.analyzer.pkts:,} pacchetti analizzati, {n:,} dati sostituiti · report {size} "
+                            f"(~{tok // 1000}k token){warn}." + "".join("  · " + x for x in res.notes))
 
         def _highlight(self, res):
             app = self.app
@@ -1319,6 +1331,18 @@ if tk is not None:
                     self.status.set(f"Salvato: {p}")
                 except OSError as e:
                     messagebox.showerror("Errore", str(e), parent=self)
+
+        def ai_find(self):
+            if self.result is None:
+                self.status.set("Avvia prima l'analisi del pcap.")
+                return
+            self.app.ai_scan("find", self.result.original, lambda: self.regenerate(), self)
+
+        def ai_review(self):
+            if self.result is None:
+                self.status.set("Avvia prima l'analisi del pcap.")
+                return
+            self.app.ai_scan("review", self._text(), lambda: self.regenerate(), self)
 
         def verify(self):
             t = self._text()

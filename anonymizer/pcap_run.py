@@ -80,6 +80,11 @@ def pcap_key(path, cfg, tshark):
     return (os.path.abspath(path), sig, cfg["detail"], use_ts, cfg.get("zeek", "off"))
 
 
+def _mmss(sec):
+    sec = int(round(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
 def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
     """Legge il pcap (e, se c'e', interroga tshark): fase lenta, da fare una volta sola."""
     cfg = sanitize_pcap(cfg)
@@ -97,16 +102,19 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
     # Zeek e' un processo a parte: parte subito e lavora mentre il lettore interno e tshark fanno il loro
     zbox, zstop = {}, threading.Event()
     zth = None
+    zt0 = time.time()
     if zr is not None:
         def _run_zeek():
             try:
                 zn = []
                 zbox["zk"] = run_zeek(zr, path, cfg, _EitherSet(cancel, zstop), None, zn)
                 zbox["notes"] = zn
+                zbox["dt"] = time.time() - zt0
             except BaseException as e:               # Cancelled o errore: lo rilancia il thread principale
                 zbox["err"] = e
         zth = threading.Thread(target=_run_zeek, daemon=True)
         zth.start()
+    t_start = time.time()
     tot = 0.9 if (use_ts or zr) else 0.85
     # il lettore interno e tshark lavorano insieme: tshark e' un altro processo (e, per le catture grandi, ne lancia piu' d'uno)
     a_w = 0.3 if use_ts else (0.7 if zr else 1.0)
@@ -123,6 +131,7 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
                 tsbox["ts"] = run_tshark(use_ts, path, None, cfg, _EitherSet(cancel, zstop),
                                          lambda f: (pb_.__setitem__(0, f), _mix()), tn)
                 tsbox["notes"] = tn
+                tsbox["dt"] = time.time() - t_start
             except BaseException as e:
                 tsbox["err"] = e
         tsth = threading.Thread(target=_run_ts, daemon=True)
@@ -131,6 +140,7 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
         ph("Lettura dei pacchetti (lettore interno)" + (" · tshark in parallelo" if use_ts else "") +
            (" · Zeek in parallelo" if zr is not None else ""))
         an = pcap_analyze(path, cfg, cancel, lambda f: (pa_.__setitem__(0, f), _mix()))
+        dt_int = time.time() - t_start
         ts = None
         if tsth is not None:
             ph("tshark: estrazione dei campi dei protocolli" + (" · Zeek in parallelo" if zr is not None else ""))
@@ -158,6 +168,13 @@ def pcap_load(path, cfg, cancel=None, progress=None, tshark=None, phase=None):
             raise zbox["err"]
         zk = zbox.get("zk")
         notes.extend(zbox.get("notes", []))
+    parts_t = [f"lettore interno {_mmss(dt_int)}"]
+    if "dt" in tsbox:
+        parts_t.append(f"tshark {_mmss(tsbox['dt'])}")
+    if "dt" in zbox:
+        parts_t.append(f"Zeek {_mmss(zbox['dt'])}")
+    if len(parts_t) > 1 or time.time() - t_start > 60:
+        notes.append("Tempi (in parallelo): " + " · ".join(parts_t) + f" · totale {_mmss(time.time() - t_start)}.")
     return PcapLoaded(an, ts, notes, pcap_key(path, cfg, tshark), zk)
 
 

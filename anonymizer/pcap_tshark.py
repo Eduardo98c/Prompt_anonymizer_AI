@@ -97,7 +97,7 @@ def tshark_valid_fields(exe):
 
 
 # pacchetti sui quali girano le passate accessorie di tshark (gerarchia protocolli, expert): con piu' core si va piu' a fondo
-SIDE_PASS_PACKETS = 300000 if _cpus() < 4 else (600000 if _cpus() < 8 else 1500000)
+SIDE_PASS_PACKETS = 300000 if _cpus() < 4 else 600000
 
 
 PARALLEL_MIN_BYTES = 24 * 1024 * 1024           # sotto questa dimensione tshark gira in un solo processo
@@ -278,7 +278,8 @@ def run_tshark(exe, path, total, cfg, cancel=None, progress=None, notes=None):
         size = os.path.getsize(path)
     except OSError:
         size = 0
-    nparts = min(6, max(1, _cpus() - 1)) if size >= PARALLEL_MIN_BYTES else 1
+    # con Zeek attivo (un altro processo pesante) meno blocchi, per non far litigare i core
+    nparts = min(4 if cfg.get("zeek", "off") != "off" else 6, max(1, _cpus() - 1)) if size >= PARALLEL_MIN_BYTES else 1
     if nparts < 2 or cfg.get("tshark_parallel") is False:
         return _run_tshark_single(exe, path, total, cfg, cancel, progress, notes)
     tmp = None

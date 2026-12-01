@@ -205,7 +205,7 @@ if tk is not None:
 
         def _build_words_tab(self, parent):
             self.list_w = {}
-            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / regex:)"),
+            for col, (kind, title) in enumerate((("custom", "Parole da sostituire SEMPRE  (word: / name: / id: / regex:)"),
                                                  ("ignore", "Valori da NON toccare MAI"))):
                 lf = ttk.LabelFrame(parent, text=title, padding=4)
                 lf.grid(row=0, column=col, sticky="nsew", padx=(0, 8))

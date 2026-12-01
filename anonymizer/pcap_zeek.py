@@ -197,14 +197,26 @@ def _zeek_command(runner, path, tmp, name):
         pw, tw = _win_to_wsl(path), _win_to_wsl(tmp)
         if not pw or not tw:
             return None, tmp, "percorso non raggiungibile da WSL (usa un file su un'unita' locale, es. C:\\)"
-        shcmd = f"cd {q(tw)} && {q(runner.exe)} -C -r {q(pw)} LogAscii::use_json=T"
+        # la lettura da /mnt/c (9p) e' molto lenta: il pcap viene copiato nel disco di WSL, Zeek lavora li' e i log tornano
+        shcmd = (f"w=$(mktemp -d /tmp/pa_zeek_XXXXXX) && cp {q(pw)} \"$w/in.pcap\" && cd \"$w\" && "
+                 f"{q(runner.exe)} -C -r in.pcap LogAscii::use_json=T; cp \"$w\"/*.log {q(tw)}/ 2>/dev/null; "
+                 f"cd /tmp; rm -rf \"$w\"")
         return [shutil.which("wsl") or "wsl", "-e", "sh", "-c", shcmd], tmp, None
+    if _zeek_docker_stdin():
+        # Windows/macOS: il bind mount di una cartella dell'host e' lento (9p/virtiofs); il pcap entra dallo stdin
+        cmd = [runner.exe, "run", "--rm", "-i", "--name", name, "-v", f"{tmp}:/out", "-w", "/out", ZEEK_IMAGE,
+               "sh", "-c", "cat > /tmp/in.pcap && zeek -C -r /tmp/in.pcap LogAscii::use_json=T"]
+        return cmd, tmp, None
     cmd = [runner.exe, "run", "--rm", "--name", name, "-v", f"{os.path.dirname(os.path.abspath(path))}:/data:ro",
            "-v", f"{tmp}:/out", "-w", "/out"]
     if hasattr(os, "getuid"):
         cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
     cmd += [ZEEK_IMAGE, "zeek", "-C", "-r", "/data/" + os.path.basename(path), "LogAscii::use_json=T"]
     return cmd, tmp, None
+
+
+def _zeek_docker_stdin():
+    return os.environ.get("PA_ZEEK_DOCKER_STDIN", "1" if not sys.platform.startswith("linux") else "0") == "1"
 
 
 def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
@@ -222,9 +234,15 @@ def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
         kw = {}
         if sys.platform.startswith("win"):
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        fin = None
         try:
+            if runner.kind == "docker" and _zeek_docker_stdin():
+                fin = open(path, "rb")
+                kw["stdin"] = fin
             p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=errf, **kw)
         except OSError as e:
+            if fin:
+                fin.close()
             if notes is not None:
                 notes.append(f"Zeek non eseguito: {e}")
             return None
@@ -243,6 +261,8 @@ def run_zeek(runner, path, cfg, cancel=None, progress=None, notes=None):
             if progress:
                 progress(min(0.9, 1 - 1 / (1 + (time.time() - t0) / 120.0)))
             time.sleep(0.3)
+        if fin:
+            fin.close()
         errf.seek(0)
         err = errf.read(3000).decode("utf-8", "replace").strip()
         logs = sorted(f for f in os.listdir(tmp) if f.endswith(".log"))

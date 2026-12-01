@@ -17,7 +17,7 @@ from .constants import Finding, Item, Match, P, Result
 from .data_names import CODE_ALLOW, FIRST_NAMES, LAST_NAMES, PARTICLES, SAFE_HOSTS, SAFE_USERS, STOP
 from .faker import Faker, PLACEHOLDER, is_stop_word, key_category, person_shape
 from .patterns import DEFAULT_NUM, RE_ADDRESS, RE_B64, RE_BASIC, RE_BEARER, RE_CAPSEQ, RE_CARD, RE_CF, RE_CLI, RE_CODE1, RE_CODE2, RE_CONN, RE_D_COMPACT, RE_D_DMY, RE_D_EPOCH, RE_D_ISO, RE_D_TEXT, RE_EMAIL, RE_ENTROPY, RE_HASH, RE_HEXBLOB, RE_HEXCOLON, RE_HOST, RE_IBAN, RE_IKV, RE_INSERT, RE_IPMASK, RE_IPV4, RE_IPV6, RE_JOINED_NAME, RE_LKV, RE_MAC, RE_NUM, RE_PATH, RE_PEM, RE_PHONE, RE_PIVA, RE_QKV, RE_SQLPW, RE_SQLSTR, RE_TIME, RE_TITLE, RE_TOKENS, RE_UUID, RE_WORD, RE_YEAR
-from .terms import term_patterns
+from .terms import compile_id_template, term_patterns
 from .textio import Cancelled, chunk_stream, line_starts
 
 _POOL = {"pool": None, "n": 0}
@@ -116,6 +116,11 @@ class Anonymizer:
                     continue
                 for m in pat.finditer(text):
                     add(m.start(), m.end(), "custom", P["custom"])
+            elif low.startswith("id:"):
+                rx, _err = compile_id_template(line[3:])
+                if rx is not None:
+                    for m in rx.finditer(text):
+                        add(m.start(), m.end(), "id", P["custom"])
             elif low.startswith("word:"):
                 words.append(line[5:].strip())
             elif low.startswith("name:"):

@@ -16,6 +16,7 @@ from .compat import ScrolledText, filedialog, messagebox, simpledialog, tk, ttk
 from .config import clean_name, config_path, default_config, load_config, make_profile, sanitize_profile, save_config, unique_name
 from .constants import DATE_NUM_KEYS, GROUP, GROUP_COLOR, GROUP_LABEL, OPTIONS
 from .engine import Anonymizer
+from .local_ai import llm_scan, sanitize_llm
 from .patterns import DEFAULT_NUM, NUM_DECIMALS, NUM_MODES
 from .pcap_defs import PCAP_DEFAULTS
 from .session import SessionError, session_dumps, session_is_encrypted, session_loads
@@ -24,7 +25,7 @@ from .terms import format_terms, merge_lines, parse_table, read_text_guess
 from .textio import Cancelled, ChangeIndex, FileLines, LARGE_TEXT, MAP_VIEW_MAX, PREVIEW_CHARS, TextLines, open_text_source, text_blocks
 if tk is not None:
     from .gui_batch import BatchWindow
-    from .gui_dialogs import ImportListDialog, VerifyDialog
+    from .gui_dialogs import AIProgress, IdPatternDialog, ImportListDialog, LocalAIDialog, VerifyDialog
     from .gui_pcap import PcapWindow, RestoreWindow, SessionsWindow
     from .gui_review import ReviewWindow
     from .gui_theme import apply_theme, gradient_strip
@@ -94,6 +95,9 @@ if tk is not None:
             ttk.Button(bar, text="Salva…", command=self.save_out).pack(side="left")
             ttk.Button(bar, text="🔍 Revisione", command=self.open_review).pack(side="left", padx=6)
             ttk.Button(bar, text="✔ Verifica", command=self.verify_now).pack(side="left")
+            ttk.Button(bar, text="🤖 Cerca con IA", command=lambda: self.ai_scan("find")).pack(side="left", padx=(6, 0))
+            ttk.Button(bar, text="🤖 Verifica con IA", command=lambda: self.ai_scan("review")).pack(side="left", padx=6)
+            ttk.Button(bar, text="⚙", width=3, command=self.open_llm_settings).pack(side="left")
             ttk.Button(bar, text="📡 PCAP…", command=self.open_pcap).pack(side="left", padx=6)
             ttk.Button(bar, text="🗂 Cartella…", command=self.open_batch).pack(side="left")
             ttk.Button(bar, text="Pulisci", command=self.clear).pack(side="left", padx=(0, 6))
@@ -164,9 +168,12 @@ if tk is not None:
             ttk.Checkbutton(lf, text="Verifica il risultato prima di copiare/salvare",
                             variable=self.verify_on).pack(anchor="w")
             cf = ttk.LabelFrame(tab_c, text="Termini sempre da sostituire\n(uno per riga · word:… parola intera · "
-                                            "name:… nome persona · regex:…)", padding=4)
+                                            "name:… nome persona · id:… matricola · regex:…)", padding=4)
             cf.pack(fill="both", expand=True, pady=(6, 0))
-            ttk.Button(cf, text="📥 Importa elenco (CSV/TXT)…", command=self.import_list).pack(anchor="w", pady=(0, 4))
+            bf = ttk.Frame(cf)
+            bf.pack(anchor="w", pady=(0, 4))
+            ttk.Button(bf, text="📥 Importa elenco…", command=self.import_list).pack(side="left")
+            ttk.Button(bf, text="🆔 Modello matricola…", command=self.open_id_pattern).pack(side="left", padx=4)
             self.custom = tk.Text(cf, height=5, width=32, font=self._mono())
             self.custom.pack(fill="both", expand=True)
             igf = ttk.LabelFrame(tab_c, text="Valori da NON toccare (uno per riga)", padding=4)
@@ -391,7 +398,7 @@ if tk is not None:
                 self.after(50, self.anonymize)      # applico subito la correzione
 
         # -- liste del profilo: «non sostituire mai» / «sostituisci sempre» / import ----
-        def add_to_list(self, kind, values, quiet=False):
+        def add_to_list(self, kind, values, quiet=False, raw=False):
             """Aggiunge valori alla lista (kind: 'ignore' | 'custom') del profilo attivo e salva.
             Restituisce quanti ne ha aggiunti."""
             vals = [v.strip() for v in values if v and v.strip() and "\n" not in v]
@@ -399,7 +406,7 @@ if tk is not None:
                 self.status.set("Valore non aggiungibile (vuoto o su piu' righe).")
                 return 0
             widget = self.ignore if kind == "ignore" else self.custom
-            lines = vals if kind == "ignore" else format_terms(vals, "word")
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
             txt, added, dup = merge_lines(widget.get("1.0", "end-1c"), lines)
             if added:
                 widget.delete("1.0", "end")
@@ -421,6 +428,9 @@ if tk is not None:
             prof["ignore_values"] = self.ignore.get("1.0", "end-1c")
             self._write_config()
             self._update_dirty_label()
+
+        def open_id_pattern(self):
+            IdPatternDialog(self, lambda line: self.add_to_list("custom", [line], raw=True))
 
         def import_list(self):
             path = filedialog.askopenfilename(
@@ -515,7 +525,7 @@ if tk is not None:
                     "verify_before_copy": self.verify_on.get(),
                     "session_auto": self.sess_auto.get(), "session_encrypt": self.sess_encrypt.get(),
                     "autosave": self.autosave.get(), "geometry": self.geometry(),
-                    "tshark_path": self.tshark_path}
+                    "tshark_path": self.tshark_path, "local_ai": self.llm_cfg}
 
         def _write_config(self, quiet=True):
             try:
@@ -530,6 +540,7 @@ if tk is not None:
             cfg = cfg or default_config()
             self.profiles, self.active = cfg["profiles"], cfg["active_profile"]
             self.tshark_path = cfg.get("tshark_path", "")
+            self.llm_cfg = sanitize_llm(cfg.get("local_ai"))
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
                              (self.verify_on, "verify_before_copy"), (self.sess_auto, "session_auto"),
@@ -1202,6 +1213,73 @@ if tk is not None:
                     self.status.set("Liste aggiornate: riesegui l'anonimizzazione del file.")
             else:
                 self.status.set(f"Verifica: {len(findings)} elementi sospetti nel risultato.")
+
+        def open_llm_settings(self):
+            LocalAIDialog(self)
+
+        def ai_scan(self, mode, text=None, rerun=None, parent=None):
+            """IA locale (opzionale). mode 'find': cerca altri dati nel testo ORIGINALE; 'review': controlla il RISULTATO.
+            Le proposte si vedono in una finestra: l'utente sceglie cosa aggiungere alle liste del profilo."""
+            if self.busy:
+                self.status.set("Elaborazione gia' in corso… attendi oppure premi Annulla.")
+                return
+            c = sanitize_llm(self.llm_cfg)
+            if not c["model"]:
+                if messagebox.askyesno("IA locale", "L'IA locale non e' ancora configurata.\nVuoi impostarla ora?",
+                                       parent=parent or self):
+                    self.open_llm_settings()
+                return
+            if text is None:
+                text = self.inp.get("1.0", "end-1c") if mode == "find" else self._out_text()
+            if not text.strip():
+                self.status.set("Niente da controllare: " + ("scrivi o incolla un testo." if mode == "find"
+                                                              else "anonimizza prima un testo."))
+                return
+            opts, _custom, _ign, _ = self._job_params()
+            label = "L'IA locale cerca altri dati" if mode == "find" else "L'IA locale verifica il risultato"
+
+            win = AIProgress(parent or self, "IA locale: " + ("ricerca di altri dati" if mode == "find" else "verifica"),
+                             lambda: self.cancel_ev.set(), self.status)
+
+            def report(phase, **kw):
+                win.set(phase, **kw)                      # solo dati: la finestra li legge dal thread della GUI
+
+            def func(progress, cancel):
+                return llm_scan(text, c, mode, self.engine, opts, progress, cancel, report)
+
+            def finish(res, err):
+                try:
+                    win.destroy()
+                except tk.TclError:
+                    pass
+                if err is not None:
+                    if isinstance(err, Cancelled):
+                        self.status.set("IA locale: annullato.")
+                    else:
+                        self.status.set(f"IA locale: {err}")
+                        messagebox.showerror("IA locale", f"{err}", parent=parent or self)
+                    return
+                findings, notes = res
+                if not findings:
+                    self.status.set("🤖 IA locale: nessun dato da segnalare." + ("  " + " ".join(notes) if notes else ""))
+                    return
+                if mode == "find":
+                    head = f"🤖 L'IA locale propone {len(findings)} dati da censurare."
+                    intro = ("Sono valori che i rilevatori automatici non hanno trovato. Controlla: i modelli piccoli "
+                             "sbagliano. «Sostituisci sempre» li aggiunge ai termini del profilo; poi rianonimizza.")
+                else:
+                    head = f"🤖 L'IA locale segnala {len(findings)} possibili dati rimasti nel risultato."
+                    intro = ("Possibili dati reali rimasti (i falsi generati sono gia' esclusi). Controlla: puo' sbagliare. "
+                             "«Sostituisci sempre» li aggiunge ai termini del profilo; poi rianonimizza.")
+                dlg = VerifyDialog(parent or self, findings, False, notes, False, "", head, intro)
+                dlg.app = self
+                (parent or self).wait_window(dlg)
+                if dlg.result == "rerun":
+                    if rerun:
+                        rerun()
+                    else:
+                        self.after(50, self.anonymize)
+            self._run_task(label, func, finish, determinate=True)
 
         def _show_verify(self, findings, trunc, notes, can_proceed, label):
             dlg = VerifyDialog(self, findings, trunc, notes, can_proceed, label)

@@ -25,7 +25,7 @@ la libreria standard di Python.
 |---|---|
 | **Revisione** | evidenziazione colorata dei dati trovati, clic su un dato per vedere il corrispondente anonimizzato (F3 / Maiusc‑F3 per scorrere), censura/protezione di una selezione, tasto destro «Non sostituire mai / Sostituisci sempre» |
 | **File grandi** | elaborazione a blocchi (20–30 MB senza bloccare la finestra), revisione prima/dopo, salvataggio su file |
-| **Profili** | insiemi di regole con liste personalizzate (`word:`, `name:`, `regex:`, valori da non toccare), import da CSV/TXT |
+| **Profili** | insiemi di regole con liste personalizzate (`word:`, `name:`, `id:` per matricole/username, `regex:`, valori da non toccare), import da CSV/TXT |
 | **Verifica finale** | controllo dei residui sospetti prima di copiare o salvare |
 | **Cartelle** | pulsante **🗂 Cartella…**: anonimizza tutti i file di una directory (anche sottocartelle) in una cartella di output con la stessa struttura; barra di avanzamento, **stima del tempo residuo**, velocità e stato di ogni file; mappatura condivisa tra i file |
 | **PCAP** | trasforma una cattura in un **report testuale anonimizzato** adatto all'AI (vedi sotto) |
@@ -75,6 +75,17 @@ all'output della cartella; in chiaro resta solo nella libreria). Da qualsiasi fi
   coprono piu' pacchetti. Sui testi grandi il rilevamento gira su processi paralleli mentre la sostituzione resta in
   ordine (stessa mappatura coerente). Il ripristino usa una ricerca ad albero lineare nel testo (decine di migliaia di
   falsi senza rallentare). Si puo' disattivare il parallelismo con la variabile d'ambiente `PA_NO_POOL=1`.
+- **IA locale (opzionale)**: con Ollama, LM Studio, llama.cpp o vLLM in esecuzione sul tuo computer (⚙ accanto ai pulsanti) hai
+  due controlli in piu', ognuno col suo pulsante, anche nella finestra PCAP: **🤖 Cerca con IA** (sul testo originale, propone
+  nomi di persone/aziende/progetti/identificativi che i rilevatori non hanno trovato) e **🤖 Verifica con IA** (sul risultato:
+  segnala dati reali rimasti, escludendo i falsi generati). Le proposte si vedono in una finestra: scegli cosa aggiungere ai
+  termini da sostituire e rianonimizzi. Sicurezza: solo `localhost` (o IP privati se lo consenti), mai domini o Internet,
+  nessun proxy; un valore proposto conta solo se compare davvero nel testo. Nulla parte se non premi i pulsanti. Durante il lavoro compare una finestra con la fase (collegamento, blocco k di n),
+  i dati trovati, il tempo trascorso e «Annulla» (immediato); server spento o modello inesistente danno un messaggio chiaro.
+- **Zeek veloce su Windows**: con WSL il pcap viene copiato nel disco di WSL (la lettura da `/mnt/c` e' lenta) e i log tornano
+  alla fine; con Docker su Windows/macOS il pcap entra dallo stdin invece che da un bind mount (`PA_ZEEK_DOCKER_STDIN=0/1`
+  per forzare). Il risultato mostra i **tempi per fase** (lettore interno, tshark, Zeek) e la **dimensione del report**
+  con avviso se supera ~150k token.
 - **Dati codificati e cifrati**: oltre a «Stringhe ad alta entropia» (token ignoti, ora attivabile da sola anche nei PCAP),
   la regola «Dati codificati/cifrati» trova base64/base64url (anche senza `=`), blocchi esadecimali lunghi e fingerprint
   `AA:BB:…` (cookie, ticket di sessione TLS, seriali/impronte di certificati, payload cifrati stampati come testo). Con
@@ -167,9 +178,19 @@ di `anonymizer/`: modifica il file unico e rigenera. Per contribuire con un'AI, 
 
 ## Licenza
 
-Questo progetto è distribuito sotto la licenza **Apache License 2.0**. Consulta il file [LICENSE](LICENSE) per i dettagli completi.
+Da definire: aggiungi un file `LICENSE` prima di rendere pubblico il repository.
 
 
 ## Misurare la qualità dell'anonimizzazione PCAP
 `tools/pcap_audit.py` confronta il report con tshark e con un corpus di catture con segreti noti (leak, informazioni
 tecniche conservate, problemi di rete segnalati, coerenza delle sottoreti). Vedi [docs/PCAP_AUDIT.md](docs/PCAP_AUDIT.md).
+
+
+## Matricole e username aziendali (`id:`)
+
+Nelle liste personalizzate (testo, cartelle e PCAP) una riga `id:<modello>` descrive la forma degli identificativi:
+`#` cifra · `@` lettera · `*` lettera o cifra · `?` qualsiasi · `+` uno o piu' · `{n}` / `{n,m}` quantita' · `\` escape.
+Esempi: `id:STCPSS##` (STCPSS01), `id:xs#+` (xs4521), `id:@@@-#####`.
+Ogni valore diventa uno della stessa forma (stesso valore = stesso falso, ripristinabile); se coincide con uno
+username rilevato nei PCAP usa lo stesso falso. Il pulsante **🆔 Modello matricola…** apre un editor con prova dal vivo.
+Modelli troppo generici (es. solo `#`) sono rifiutati.

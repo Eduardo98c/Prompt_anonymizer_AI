@@ -7345,6 +7345,47 @@ if tk is not None:
         st.configure("Danger.TLabel", foreground=T["danger"])
         st.configure("Title.TLabel", font=("TkDefaultFont", 13, "bold"), foreground=T["fg"])
 
+    class Tooltip:
+        """Suggerimento che compare passando il mouse su un controllo."""
+        def __init__(self, widget, text):
+            self.w, self.text, self.tw, self.job = widget, text, None, None
+            widget.bind("<Enter>", self._enter, add="+")
+            widget.bind("<Leave>", self._hide, add="+")
+            widget.bind("<ButtonPress>", self._hide, add="+")
+
+        def _enter(self, _e=None):
+            self._hide()
+            self.job = self.w.after(450, self._show)
+
+        def _show(self):
+            try:
+                x, y = self.w.winfo_rootx() + 10, self.w.winfo_rooty() + self.w.winfo_height() + 4
+                self.tw = tk.Toplevel(self.w)
+                self.tw.wm_overrideredirect(True)
+                self.tw.wm_geometry(f"+{x}+{y}")
+                tk.Label(self.tw, text=self.text, justify="left", wraplength=320, bg="#fffbe6", fg="#222",
+                         relief="solid", borderwidth=1, padx=6, pady=3).pack()
+            except tk.TclError:
+                self.tw = None
+
+        def _hide(self, _e=None):
+            if self.job:
+                try:
+                    self.w.after_cancel(self.job)
+                except tk.TclError:
+                    pass
+                self.job = None
+            if self.tw is not None:
+                try:
+                    self.tw.destroy()
+                except tk.TclError:
+                    pass
+                self.tw = None
+
+    def tip(widget, text):
+        Tooltip(widget, text)
+        return widget
+
     def gradient_strip(parent, height=4, c1=None, c2=None):
         """Sottile barra sfumata indaco -> turchese."""
         c1, c2 = c1 or THEME["accent"], c2 or THEME["accent2"]
@@ -10072,25 +10113,66 @@ if tk is not None:
 
         def _build(self):
             gradient_strip(self, 4).pack(fill="x")
-            bar = ttk.Frame(self, padding=(10, 8))
+            bar = ttk.Frame(self, padding=(10, 8, 10, 2))
             bar.pack(fill="x")
-            ttk.Button(bar, text="▶ Anonimizza", style="Accent.TButton", command=self.anonymize).pack(side="left")
-            ttk.Button(bar, text="Copia", command=self.copy_out).pack(side="left", padx=6)
-            ttk.Button(bar, text="Incolla ▶", command=self.paste_and_run).pack(side="left")
-            ttk.Button(bar, text="Apri…", command=self.open_file).pack(side="left", padx=6)
-            ttk.Button(bar, text="📄 Da file…", command=self.anonymize_file).pack(side="left")
-            ttk.Button(bar, text="Salva…", command=self.save_out).pack(side="left")
-            ttk.Button(bar, text="🔍 Revisione", command=self.open_review).pack(side="left", padx=6)
-            ttk.Button(bar, text="✔ Verifica", command=self.verify_now).pack(side="left")
-            ttk.Button(bar, text="🤖 Cerca con IA", command=lambda: self.ai_scan("find")).pack(side="left", padx=(6, 0))
-            ttk.Button(bar, text="🤖 Verifica con IA", command=lambda: self.ai_scan("review")).pack(side="left", padx=6)
-            ttk.Button(bar, text="⚙", width=3, command=self.open_llm_settings).pack(side="left")
-            ttk.Button(bar, text="📡 PCAP…", command=self.open_pcap).pack(side="left", padx=6)
-            ttk.Button(bar, text="🗂 Cartella…", command=self.open_batch).pack(side="left")
-            ttk.Button(bar, text="Pulisci", command=self.clear).pack(side="left", padx=(0, 6))
-            ttk.Checkbutton(bar, text="Stessa mappatura",
-                            variable=self.persist).pack(side="right")
-            ttk.Button(bar, text="Reset mappa", command=self.reset_map).pack(side="right", padx=6)
+
+            def group(title):
+                g = ttk.LabelFrame(bar, text=title, padding=(6, 2))
+                g.pack(side="left", padx=(0, 8))
+                return g
+
+            def menu_btn(parent, text, items, width=None):
+                mb = ttk.Menubutton(parent, text=text + " ▾", **({"width": width} if width else {}))
+                m = tk.Menu(mb, tearoff=0)
+                for it in items:
+                    if it is None:
+                        m.add_separator()
+                    elif len(it) == 3:
+                        m.add_checkbutton(label=it[0], variable=it[1], command=it[2])
+                    else:
+                        m.add_command(label=it[0], command=it[1])
+                mb["menu"] = m
+                return mb
+
+            g1 = group("① Testo")
+            tip(menu_btn(g1, "📂 Carica", [
+                ("Incolla dagli appunti e anonimizza", self.paste_and_run),
+                ("Apri un file di testo nel riquadro…", self.open_file),
+                ("Anonimizza un file (Word, Excel, PDF, log…)…", self.anonymize_file)]),
+                "Porta il testo da proteggere: incolla dagli appunti o apri un file.").pack(side="left")
+            ttk.Button(g1, text="Pulisci", command=self.clear).pack(side="left", padx=(4, 0))
+            g2 = group("② Anonimizza")
+            tip(ttk.Button(g2, text="▶ Anonimizza", style="Accent.TButton", command=self.anonymize),
+                "Sostituisce i dati sensibili con dati finti coerenti (Ctrl+Invio).").pack(side="left")
+            g3 = group("③ Usa il risultato")
+            tip(ttk.Button(g3, text="📋 Copia", command=self.copy_out),
+                "Copia il testo anonimizzato da incollare nella chat dell'IA.").pack(side="left")
+            tip(ttk.Button(g3, text="💾 Salva…", command=self.save_out),
+                "Salva il testo anonimizzato in un file.").pack(side="left", padx=(4, 0))
+            g4 = group("Controlla")
+            tip(menu_btn(g4, "🔍 Controlla", [
+                ("Revisione manuale (evidenzia e correggi)", self.open_review),
+                ("Verifica con le regole", self.verify_now),
+                None,
+                ("🤖 Cerca dati con IA locale", lambda: self.ai_scan("find")),
+                ("🤖 Verifica risultato con IA locale", lambda: self.ai_scan("review")),
+                ("⚙ Impostazioni IA locale…", self.open_llm_settings)]),
+                "Controlli aggiuntivi: revisione a mano, verifica con regole, IA locale (opzionale).").pack(side="left")
+            g5 = group("Altre sorgenti")
+            tip(ttk.Button(g5, text="📡 PCAP…", command=self.open_pcap),
+                "Analizza e anonimizza una cattura di rete (.pcap/.pcapng).").pack(side="left")
+            tip(ttk.Button(g5, text="🗂 Cartella…", command=self.open_batch),
+                "Anonimizza in blocco tutti i file di una cartella.").pack(side="left", padx=(4, 0))
+            tip(menu_btn(bar, "⋯ Altro", [
+                ("Mantieni la stessa mappatura tra un'esecuzione e l'altra", self.persist, lambda: None),
+                ("Azzera la mappatura (nuovi dati finti)", self.reset_map),
+                None,
+                ("Guida rapida…", self.show_guide)]),
+                "Mappatura, azzeramento e guida.").pack(side="right")
+            self.guide_lbl = ttk.Label(self, style="Muted.TLabel", padding=(12, 0, 10, 4), text=(
+                "Flusso: ① carica il testo → ② Anonimizza → ③ Copia e incolla nell'IA → "
+                "④ incolla la risposta nella scheda «Ripristina risposta AI» per riavere i dati originali."))
+            self.guide_lbl.pack(fill="x")
 
             body = ttk.PanedWindow(self, orient="horizontal")
             body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
@@ -10213,6 +10295,16 @@ if tk is not None:
             self.out = self._text(t1)
             self.out.pack(fill="both", expand=True)
             self.right_nb = nb
+
+            def _init_sashes(body=body):
+                try:
+                    w = body.winfo_width()
+                    if w > 700:
+                        body.sashpos(0, 430)
+                        body.sashpos(1, 430 + int((w - 430) * 0.45))
+                except tk.TclError:
+                    pass
+            self.after(150, _init_sashes)
             for ev in (("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",)):
                 self.out.bind(ev, self._popup_out)
             self.inp.bind("<ButtonRelease-1>", lambda e: self._nav_click("in", e), add="+")
@@ -11200,6 +11292,18 @@ if tk is not None:
                     self.status.set("Liste aggiornate: riesegui l'anonimizzazione del file.")
             else:
                 self.status.set(f"Verifica: {len(findings)} elementi sospetti nel risultato.")
+
+        def show_guide(self):
+            messagebox.showinfo("Guida rapida", (
+                "1. CARICA il testo (incolla o apri un file) nel riquadro a sinistra.\n"
+                "2. ANONIMIZZA: i dati sensibili diventano dati finti coerenti.\n"
+                "3. COPIA il risultato e incollalo nella chat dell'IA.\n"
+                "4. Quando l'IA risponde, incolla la risposta nella scheda «Ripristina risposta AI» "
+                "e premi Ripristina: tornano i dati originali (anche in file Word/PDF).\n\n"
+                "Altre sorgenti: PCAP (catture di rete) e Cartella (molti file insieme).\n"
+                "Regole: scegli un PROFILO a sinistra; nella scheda «Liste» aggiungi termini, matricole (id:) "
+                "e valori da non toccare.\n"
+                "Controlla: revisione manuale, verifica con regole, IA locale opzionale."), parent=self)
 
         def open_llm_settings(self):
             LocalAIDialog(self)

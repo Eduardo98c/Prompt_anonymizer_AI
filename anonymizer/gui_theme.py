@@ -103,6 +103,49 @@ if tk is not None:
         st.configure("Title.TLabel", font=("TkDefaultFont", 13, "bold"), foreground=T["fg"])
 
 
+    class Tooltip:
+        """Suggerimento che compare passando il mouse su un controllo."""
+        def __init__(self, widget, text):
+            self.w, self.text, self.tw, self.job = widget, text, None, None
+            widget.bind("<Enter>", self._enter, add="+")
+            widget.bind("<Leave>", self._hide, add="+")
+            widget.bind("<ButtonPress>", self._hide, add="+")
+
+        def _enter(self, _e=None):
+            self._hide()
+            self.job = self.w.after(450, self._show)
+
+        def _show(self):
+            try:
+                x, y = self.w.winfo_rootx() + 10, self.w.winfo_rooty() + self.w.winfo_height() + 4
+                self.tw = tk.Toplevel(self.w)
+                self.tw.wm_overrideredirect(True)
+                self.tw.wm_geometry(f"+{x}+{y}")
+                tk.Label(self.tw, text=self.text, justify="left", wraplength=320, bg="#fffbe6", fg="#222",
+                         relief="solid", borderwidth=1, padx=6, pady=3).pack()
+            except tk.TclError:
+                self.tw = None
+
+        def _hide(self, _e=None):
+            if self.job:
+                try:
+                    self.w.after_cancel(self.job)
+                except tk.TclError:
+                    pass
+                self.job = None
+            if self.tw is not None:
+                try:
+                    self.tw.destroy()
+                except tk.TclError:
+                    pass
+                self.tw = None
+
+
+    def tip(widget, text):
+        Tooltip(widget, text)
+        return widget
+
+
     def gradient_strip(parent, height=4, c1=None, c2=None):
         """Sottile barra sfumata indaco -> turchese."""
         c1, c2 = c1 or THEME["accent"], c2 or THEME["accent2"]

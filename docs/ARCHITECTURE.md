@@ -1,7 +1,7 @@
 # Prompt Anonymizer — architettura e mappa dei moduli
 
 > File **generato automaticamente** da `split_project.py` — non modificarlo a mano.
-> Sorgente: `prompt_anonymizer.py` (11,650 righe, sha256 `b27fa28b0647`) · generato il 2026-12-01
+> Sorgente: `prompt_anonymizer.py` (11,754 righe, sha256 `6655803dc1b0`) · generato il 2026-12-01
 
 ## Come riprendere il lavoro (anche con un'altra AI)
 
@@ -469,67 +469,70 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 
 ### `anonymizer/gui_theme.py` — GUI: tema, stile ttk, barra a gradiente
 
-~108 righe · dipende da: `compat`, `constants` · usato da: `gui_app`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`
+~147 righe · dipende da: `compat`, `constants` · usato da: `gui_app`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`
 
 - costanti/variabili (righe 7257-7257): `tkfont`
 - `apply_theme(root)` (righe 7259-7346) Stile unico per tutta l'applicazione (ttk 'clam' ritoccato).
-- `gradient_strip(parent, height=4, c1=None, c2=None)` (righe 7348-7366) Sottile barra sfumata indaco -> turchese.
+- **class `Tooltip`** (righe 7348-7383) Suggerimento che compare passando il mouse su un controllo.
+  - metodi: __init__, _enter, _show, _hide
+- `tip(widget, text)` (righe 7385-7387)
+- `gradient_strip(parent, height=4, c1=None, c2=None)` (righe 7389-7407) Sottile barra sfumata indaco -> turchese.
 
 ### `anonymizer/gui_review.py` — GUI: finestra di revisione prima/dopo per file grandi (ReviewWindow)
 
 ~324 righe · dipende da: `compat`, `constants`, `gui_theme`, `textio` · usato da: `gui_app`
 
-- **class `ReviewWindow`** (righe 7370-7693) Revisione prima/dopo a pagine: originale e anonimizzato affiancati, con tutte le
+- **class `ReviewWindow`** (righe 7411-7734) Revisione prima/dopo a pagine: originale e anonimizzato affiancati, con tutte le
   - metodi: __init__, _build, _pane, _yview, _xview, _wheel, load, _fill, _click, _popup, _add, _visible, select, _candidates, step, goto, find
 
 ### `anonymizer/gui_dialogs.py` — GUI: dialoghi di verifica finale e di import elenchi
 
 ~446 righe · dipende da: `compat`, `constants`, `faker`, `gui_theme`, `local_ai`, `terms` · usato da: `gui_app`, `gui_pcap`
 
-- **class `VerifyDialog`** (righe 7697-7791) Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun.
+- **class `VerifyDialog`** (righe 7738-7832) Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun.
   - metodi: __init__, _sel, _add, _rerun, _proceed
-- **class `AIProgress`** (righe 7794-7853) Finestrella «IA locale al lavoro»: fase, blocco, tempo trascorso, dati trovati, Annulla.
+- **class `AIProgress`** (righe 7835-7894) Finestrella «IA locale al lavoro»: fase, blocco, tempo trascorso, dati trovati, Annulla.
   - metodi: __init__, set, _cancel, _tick
-- **class `LocalAIDialog`** (righe 7856-7966) Impostazioni dell'IA locale (opzionale): server, modello, prova di connessione.
+- **class `LocalAIDialog`** (righe 7897-8007) Impostazioni dell'IA locale (opzionale): server, modello, prova di connessione.
   - metodi: __init__, _cfg, _int, _detect, _test, _save
-- **class `IdPatternDialog`** (righe 7969-8041) Crea un modello di matricola/username (id:...) con prova dal vivo; add_cb(riga) lo aggiunge al profilo.
+- **class `IdPatternDialog`** (righe 8010-8082) Crea un modello di matricola/username (id:...) con prova dal vivo; add_cb(riga) lo aggiunge al profilo.
   - metodi: __init__, _preview, _add
-- **class `ImportListDialog`** (righe 8044-8150) Anteprima e opzioni per importare un elenco (CSV/TXT) nei termini del profilo.
+- **class `ImportListDialog`** (righe 8085-8191) Anteprima e opzioni per importare un elenco (CSV/TXT) nei termini del profilo.
   - metodi: __init__, _refill, _column, _terms, _update, _ok
 
 ### `anonymizer/gui_pcap.py` — GUI: finestra PCAP (originale/anonimizzato affiancati, profilo, regole, liste)
 
 ~1,321 righe · dipende da: `batch`, `compat`, `config`, `constants`, `faker`, `gui_dialogs`, `gui_theme`, `pcap_defs`, `pcap_report`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `restore_docs`, `session`, `session_store`, `terms`, `textio` · usato da: `gui_app`
 
-- `open_folder(path)` (righe 8154-8163)
-- `session_state_interactive(app, parent, path)` (righe 8165-8193) Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida.
-- **class `SessionsWindow`** (righe 8195-8414) Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina.
+- `open_folder(path)` (righe 8195-8204)
+- `session_state_interactive(app, parent, path)` (righe 8206-8234) Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida.
+- **class `SessionsWindow`** (righe 8236-8455) Libreria delle sessioni di mappatura: carica, unisci, rinomina, elimina, importa, ripristina.
   - metodi: __init__, _enc_toggled, refresh, _sel, load, merge, restore_with, rename, delete, import_file, save_current, reset_current
-- **class `RestoreWindow`** (righe 8416-8685) Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
+- **class `RestoreWindow`** (righe 8457-8726) Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
   - metodi: __init__, _fill_maps, pick_file, _warn_dups, _faker, run_text, open_text, copy, save, run_file, _restore_doc, pick_in, pick_out, _log, run_folder
-- **class `PcapWindow`** (righe 8688-9479) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
+- **class `PcapWindow`** (righe 8729-9520) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
   - metodi: __init__, _build_card, _card_clear, _file_summary, _card_idle, _card_running, _card_tick, _card_hide, _cancel_load, start, _prof_data, _pcfg, _store, _params, _on_profile, refresh_profiles, _load_profile, _build_rules, _build_lists, _focus_sync, _set_list, _list_edited, _schedule, _show_cov, _yview, _wheel, _word_at, _popup, _add, _click, _cfg, _push, _auto, _small, _ts_changed, detect_zeek, pc_zeek_mode, _zeek_shown, pull_zeek, browse_ts …
 
 ### `anonymizer/gui_batch.py` — GUI: finestra «Cartella» (anonimizza tutti i file di una directory con barra e stima dei tempi)
 
 ~537 righe · dipende da: `batch`, `compat`, `config`, `constants`, `gui_theme`, `pcap_defs`, `pcap_tshark`, `textio` · usato da: `gui_app`
 
-- **class `BatchWindow`** (righe 9481-10017) 
+- **class `BatchWindow`** (righe 9522-10058) 
   - metodi: __init__, _pdata, _store, _on_profile, _build_rules_tab, _opt_changed, _build_words_tab, _list_key, _list_edited, _build_pcap_tab, _open_pcap_win, _pcap_changed, _load_profile, pick_src, pick_dst, _focus_sync, _rescan_later, _scan, _params, start, cancel, _poll, _show_detail, nfiles, _finish, open_out, _close
 
 ### `anonymizer/gui_app.py` — GUI: finestra principale (classe App)
 
-~1,468 righe · dipende da: `compat`, `config`, `constants`, `engine`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`, `gui_theme`, `local_ai`, `patterns`, `pcap_defs`, `session`, `session_store`, `terms`, `textio` · usato da: `app_main`
+~1,531 righe · dipende da: `compat`, `config`, `constants`, `engine`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`, `gui_theme`, `local_ai`, `patterns`, `pcap_defs`, `session`, `session_store`, `terms`, `textio` · usato da: `app_main`
 
-- **class `App`** (righe 10022-11489) 
+- **class `App`** (righe 10063-11593) 
   - metodi: __init__, _mono, _text, _build, _build_number_options, _int, num_opts, apply_num_config, _item_at, _ctx_value, _show_ctx, _popup, _popup_out, _ctx_add, add_to_list, _commit_lists, open_id_pattern, import_list, _tag_offsets, mark, unmark, _set_all, _defaults, current_settings, load_settings, config_dict, _write_config, _init_profiles, _refresh_profiles, _is_dirty, _update_dirty_label, _poll_dirty, _confirm_leave, _activate, on_profile_selected, save_profile, _ask_name, new_profile, rename_profile, delete_profile …
 
 ### `anonymizer/app_main.py` — Punto d'ingresso: riga di comando (--cli, --pcap) e avvio della GUI
 
 ~155 righe · dipende da: `compat`, `config`, `engine`, `faker`, `gui_app`, `pcap_defs`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `restore_docs`, `session`, `session_store`, `textio` · usato da: —
 
-- `main()` (righe 11493-11643)
-- costanti/variabili (righe 11646-11649): `multiprocessing`
+- `main()` (righe 11597-11747)
+- costanti/variabili (righe 11750-11753): `multiprocessing`
 
 ---
 

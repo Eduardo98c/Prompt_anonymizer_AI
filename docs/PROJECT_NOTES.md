@@ -161,3 +161,8 @@
 - `fake()`: user e id condividono il falso per lo stesso valore.
 - UI: `IdPatternDialog` (App e PcapWindow), `add_to_list(raw=True)`, `PcapWindow._add(raw=True)`.
 - Test: tests_data/t_idpat.py
+
+
+## Barra strumenti raggruppata (UX)
+- Finestra principale: gruppi numerati ① Testo (Carica ▾, Pulisci) · ② Anonimizza · ③ Usa il risultato (Copia, Salva) · Controlla ▾ (revisione, verifica, IA locale) · Altre sorgenti (PCAP, Cartella) · ⋯ Altro ▾ (mappatura, guida).
+- `Tooltip`/`tip()` su ogni pulsante; riga di flusso sotto la barra; `App.show_guide`; sash iniziali 430 px / 45%.

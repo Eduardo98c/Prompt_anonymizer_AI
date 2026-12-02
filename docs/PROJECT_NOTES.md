@@ -166,3 +166,28 @@
 ## Barra strumenti raggruppata (UX)
 - Finestra principale: gruppi numerati ① Testo (Carica ▾, Pulisci) · ② Anonimizza · ③ Usa il risultato (Copia, Salva) · Controlla ▾ (revisione, verifica, IA locale) · Altre sorgenti (PCAP, Cartella) · ⋯ Altro ▾ (mappatura, guida).
 - `Tooltip`/`tip()` su ogni pulsante; riga di flusso sotto la barra; `App.show_guide`; sash iniziali 430 px / 45%.
+
+
+## Finestre PCAP e Cartella (UX)
+- PCAP: barra a gruppi ① Cattura · ② Anonimizza (Avvia, Rigenera) · ③ Usa il report (Copia, Salva) · Controlla ▾ (regole, IA locale) · ⋯ Altro ▾ (Ripristina, Sessioni); schede rinominate (Cosa anonimizzare / Regole / Parole / ID / Copertura / Strumenti).
+- Cartella: «🔍 Controlla i risultati ▾» dopo l'elaborazione: verifica il file selezionato (anche doppio clic) o TUTTI i file prodotti (testi e report pcap); colonna Stato mostra «verifica: N sospetti»; `VerifyDialog` per file con aggiunta alle liste del profilo della finestra e «Rianonimizza» del solo file (`_rerun_item`) seguito da nuova verifica.
+- `_is_known_fake`: example.com/org/net non sono piu' falsi positivi in verifica.
+- Test: tests_data/gui_batchver.py
+
+
+## Avanzamento e evidenziazione (finestra principale)
+- Schermata di avanzamento sovrapposta ai riquadri (`_build_task_card`, `_tc_show/_tc_update/_tc_hide`): titolo, dettaglio, barra %, trascorso e stima rimanente, Annulla. `_run_task(..., card=testo)`; usata per testi >150k caratteri, anonimizzazione a blocchi, «Anonimizza un file» e caricamento file (`_load_into_editor`: lettura a blocchi + inserimento a pezzi).
+- Testi/file grandi: `_highlight_ix` evidenzia dall'indice sostituzioni solo la parte mostrata (max 20.000 voci per lato); dopo «Anonimizza un file» `_preview_file_result` mostra l'anteprima evidenziata (flag `inp_preview`: «Anonimizza» chiede se elaborare il file intero).
+- Test: tests_data/gui_card.py
+
+
+## Allineamento finestra principale / PCAP (clic, F3, righe)
+- Funzioni comuni: clic su un dato = evidenzia il corrispondente nell'altro pannello e mostra «originale → falso» nello stato; clic fuori da un dato = evidenzia la stessa riga; F3 / Maiusc+F3 (Alt+Giu'/Su) = successivo/precedente; tasto destro = «Non sostituire mai» / «Sostituisci sempre».
+- Principale: testi piccoli usano `nav`; testi/file grandi usano l'indice `ChangeIndex` (`_ix_ready/_ix_at/_ix_focus`, firma `_ix_sig` per invalidare se i riquadri cambiano). PCAP: `_focus_k`, `_step`.
+- Regola: ogni nuova funzione di navigazione/interazione sul risultato va implementata in entrambe (vedi questa sezione).
+- Test: tests_data/gui_align.py
+
+- Clic fuori da un dato: opzione «Evidenzia la riga al clic fuori da un dato» (menu ⋯ Altro, finestra principale e PCAP, condivisa e salvata in config `line_focus`, default spenta). Riga con tag tenue `focusline`, la selezione (`tag_raise("sel")`) resta sopra e copiabile. PCAP: focus esplicito + Ctrl+C + «Copia la selezione». Test: tests_data/gui_sel.py
+
+## Revisione e verifica in PCAP (parita con la finestra principale)
+- PcapWindow: «Revisione manuale (prima/dopo)…» (ReviewWindow con ChangeIndex costruito dal risultato), «Verifica con le regole» con VerifyDialog (aggiunta alle liste del profilo della finestra, «Rianonimizza» = regenerate), verifica finale prima di Copia/Salva (`_guarded`, variabile condivisa `app.verify_on`, voce nel menu Altro). `add_to_list` e `active` come BatchWindow. Test: tests_data/gui_pcapver.py

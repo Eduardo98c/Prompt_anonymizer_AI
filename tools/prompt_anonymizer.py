@@ -1689,7 +1689,7 @@ def compile_id_template(tpl):
         res = (None, err)
     else:
         try:
-            res = (re.compile(r"(?<![A-Za-z0-9_])(?:" + "".join(out) + r")(?![A-Za-z0-9_])", re.I), None)
+            res = (re.compile(r"(?<![A-Za-z0-9])(?:" + "".join(out) + r")(?![A-Za-z0-9])", re.I), None)
         except re.error as e:
             res = (None, str(e))
     if len(_ID_TPL_CACHE) > 500:
@@ -2458,8 +2458,8 @@ class Anonymizer:
         """True se value e' un falso (o fatto di soli falsi) generato in questa sessione."""
         known = self.faker.reverse
         low = value.lower()
-        if low in known:
-            return True
+        if low in known or low in ("example.com", "example.org", "example.net"):
+            return True          # dominio fisso usato dai falsi (email / host)
         toks = [t.lower() for t in RE_WORD.findall(value) if len(t) >= 2]
         toks = [t for t in toks if t not in PARTICLES]
         return bool(toks) and all(t in known for t in toks)
@@ -7207,7 +7207,7 @@ def normalize_config(d):
     if active not in profiles:
         active = next(iter(profiles))
     cfg = {"version": 2, "active_profile": active, "profiles": profiles}
-    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy", "session_auto", "session_encrypt"):
+    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy", "session_auto", "session_encrypt", "line_focus"):
         if isinstance(d.get(k), bool):
             cfg[k] = d[k]
     if isinstance(d.get("geometry"), str):
@@ -8749,21 +8749,60 @@ if tk is not None:
             self.status = tk.StringVar(value="Scegli un file .pcap o .pcapng.")
             ttk.Label(self, textvariable=self.status, style="Muted.TLabel", anchor="w").pack(
                 fill="x", side="bottom", padx=10, pady=4)          # per prima: resta visibile anche con finestra bassa
-            bar = ttk.Frame(self, padding=(10, 8))
+            bar = ttk.Frame(self, padding=(10, 8, 10, 2))
             bar.pack(fill="x")
-            ttk.Button(bar, text="📂 Apri pcap/pcapng…", style="Accent.TButton", command=self.open_pcap).pack(side="left")
-            self.start_btn = ttk.Button(bar, text="▶ Avvia", style="Accent.TButton", command=self.start)
-            self.start_btn.pack(side="left", padx=(6, 0))
-            ttk.Button(bar, text="↻ Rigenera", command=lambda: self.regenerate()).pack(side="left", padx=6)
-            ttk.Button(bar, text="Copia", command=self.copy).pack(side="left")
-            ttk.Button(bar, text="Salva…", command=self.save).pack(side="left", padx=6)
-            ttk.Button(bar, text="✔ Verifica", command=self.verify).pack(side="left")
-            ttk.Button(bar, text="🤖 Cerca con IA", command=self.ai_find).pack(side="left", padx=(6, 0))
-            ttk.Button(bar, text="🤖 Verifica con IA", command=self.ai_review).pack(side="left", padx=6)
-            ttk.Button(bar, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left", padx=(6, 0))
-            ttk.Button(bar, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
-            self.file_lbl = ttk.Label(bar, text="(nessun file)", style="Muted.TLabel")
-            self.file_lbl.pack(side="left", padx=10)
+
+            def group(title):
+                g = ttk.LabelFrame(bar, text=title, padding=(6, 2))
+                g.pack(side="left", padx=(0, 8))
+                return g
+
+            def menu_btn(parent, text, items):
+                mb = ttk.Menubutton(parent, text=text + " ▾")
+                m = tk.Menu(mb, tearoff=0)
+                for it in items:
+                    if it is None:
+                        m.add_separator()
+                    elif len(it) == 3:
+                        m.add_checkbutton(label=it[0], variable=it[1], command=it[2])
+                    else:
+                        m.add_command(label=it[0], command=it[1])
+                mb["menu"] = m
+                return mb
+
+            g1 = group("① Cattura")
+            tip(ttk.Button(g1, text="📂 Apri pcap/pcapng…", command=self.open_pcap),
+                "Scegli il file di cattura di rete da anonimizzare.").pack(side="left")
+            g2 = group("② Anonimizza")
+            self.start_btn = tip(ttk.Button(g2, text="▶ Avvia", style="Accent.TButton", command=self.start),
+                                 "Analizza la cattura e produce il report anonimizzato.")
+            self.start_btn.pack(side="left")
+            tip(ttk.Button(g2, text="↻ Rigenera", command=lambda: self.regenerate()),
+                "Rifa' il report con le impostazioni e le liste attuali, senza rileggere il file.").pack(
+                side="left", padx=(4, 0))
+            g3 = group("③ Usa il report")
+            tip(ttk.Button(g3, text="📋 Copia", command=self.copy), "Copia il report da incollare nell'IA.").pack(side="left")
+            tip(ttk.Button(g3, text="💾 Salva…", command=self.save), "Salva il report in un file .txt.").pack(
+                side="left", padx=(4, 0))
+            g4 = group("Controlla")
+            tip(menu_btn(g4, "🔍 Controlla", [
+                ("Revisione manuale (prima/dopo)…", self.open_review),
+                ("Verifica con le regole", self.verify),
+                None,
+                ("🤖 Cerca dati con IA locale", self.ai_find),
+                ("🤖 Verifica risultato con IA locale", self.ai_review)]),
+                "Cerca dati sensibili rimasti nel report.").pack(side="left")
+            tip(menu_btn(bar, "⋯ Altro", [
+                ("Verifica il report prima di copiare/salvare", app.verify_on, lambda: None),
+                ("Evidenzia la riga al clic fuori da un dato", app.line_focus, lambda: None),
+                None,
+                ("Ripristina una risposta dell'IA…", app.open_restore),
+                ("Sessioni salvate…", app.open_sessions)]),
+                "Ripristino dei dati originali e sessioni.").pack(side="right")
+            fr_l = ttk.Frame(self, padding=(12, 0, 10, 2))
+            fr_l.pack(fill="x")
+            self.file_lbl = ttk.Label(fr_l, text="(nessun file)", style="Muted.TLabel")
+            self.file_lbl.pack(side="left")
             body = ttk.PanedWindow(self, orient="horizontal")
             body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
             left = ttk.Frame(body, width=360)
@@ -8780,11 +8819,11 @@ if tk is not None:
             nb = ttk.Notebook(left)
             nb.pack(fill="both", expand=True)
             tab1, tab_r, tab2, tab_c, tab3 = (ttk.Frame(nb, padding=4) for _ in range(5))
-            nb.add(tab1, text="Campi")
+            nb.add(tab1, text="Cosa anonimizzare")
             nb.add(tab_r, text="Regole")
-            nb.add(tab2, text="Parole")
+            nb.add(tab2, text="Parole / ID")
             nb.add(tab_c, text="Copertura")
-            nb.add(tab3, text="tshark")
+            nb.add(tab3, text="Strumenti")
             self.cov_text = tk.Text(tab_c, wrap="word", height=18, width=38, font=app._mono(), bg=THEME["card"],
                                     fg=THEME["fg"], relief="flat", borderwidth=0, state="disabled")
             self.cov_text.pack(fill="both", expand=True)
@@ -8864,8 +8903,21 @@ if tk is not None:
                 t.bind("<ButtonRelease-1>", lambda e, i=len(self.texts): self._click(i))
                 for ev in (("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",)):
                     t.bind(ev, lambda e, i=len(self.texts): self._popup(i, e))
+                # il pannello e' in sola lettura (state=disabled): Tk non gli da' il focus da solo -> niente Ctrl+C
+                t.tag_configure("focusline", background="#fff3c4")
+                t.bind("<Button-1>", lambda e, t=t: t.focus_set(), add="+")
+                for key in ("<Control-c>", "<Control-C>", "<Control-Insert>", "<Command-c>"):
+                    t.bind(key, lambda e, t=t: (t.event_generate("<<Copy>>"), "break")[1])
+                t.bind("<Control-a>", lambda e, t=t: (t.tag_add("sel", "1.0", "end-1c"), "break")[1])
+                try:
+                    t.tag_raise("sel")
+                except tk.TclError:
+                    pass
                 self.texts.append(t)
             self.orig, self.out = self.texts
+            self._cur = None
+            for key, d in (("<F3>", 1), ("<Shift-F3>", -1), ("<Alt-Down>", 1), ("<Alt-Up>", -1)):
+                self.bind(key, lambda e, d=d: self._step(d))
             self._build_card(right)
             self._pfrac, self._pphase, self._pt0 = 0.0, "", 0.0
             self._card_idle()
@@ -9187,6 +9239,10 @@ if tk is not None:
         def _popup(self, i, e):
             val = self._word_at(i, e)
             m = tk.Menu(self, tearoff=0)
+            has_sel = bool(self.texts[i].tag_ranges("sel"))
+            m.add_command(label="📋 Copia la selezione", state="normal" if has_sel else "disabled",
+                          command=lambda t=self.texts[i]: t.event_generate("<<Copy>>"))
+            m.add_separator()
             short = (val if val and len(val) <= 40 else (val[:37] + "…" if val else None))
             for kind, lab in (("ignore", "🛡 Non sostituire mai"), ("custom", "➕ Sostituisci sempre")):
                 m.add_command(label=f"{lab} «{short}»" if short else lab + " questo",
@@ -9214,9 +9270,50 @@ if tk is not None:
             self.status.set((f"Aggiunto a «{'Non toccare mai' if kind == 'ignore' else 'Sostituisci sempre'}» "
                              f"del profilo «{self.prof_name}»") if added else "Gia' presente nella lista")
 
+        def _clear_line(self):
+            for t in self.texts:
+                t.tag_remove("focus", "1.0", "end")
+                t.tag_remove("focusline", "1.0", "end")
+
+        def _focus_k(self, k):
+            """Evidenzia nei due pannelli la sostituzione k e ne mostra «originale → falso» nello stato."""
+            res, a = self.result, self.app
+            it = res.items[k]
+            self._cur = k
+            self._clear_line()
+            p0 = a._tk_index(self.starts[0], it.start), a._tk_index(self.starts[0], it.end)
+            p1 = a._tk_index(self.starts[1], it.out_start), a._tk_index(self.starts[1], it.out_end)
+            self.orig.tag_add("focus", *p0)
+            self.out.tag_add("focus", *p1)
+            self.orig.see(p0[0])
+            self.out.see(p1[0])
+            short = lambda v: v if len(v) <= 60 else v[:57] + "…"
+            self.status.set(f"{k + 1}/{len(res.items)}  «{short(it.orig)}» → «{short(it.fake)}»   "
+                            "(F3 / Maiusc+F3: successivo / precedente)")
+
+        def _step(self, d):
+            res = self.result
+            if res is None or not res.items:
+                return "break"
+            n, cur = len(res.items), getattr(self, "_cur", None)
+            if cur is None:
+                try:
+                    ln, col = (int(x) for x in self.orig.index("insert").split("."))
+                    off = self.starts[0][min(ln, len(self.starts[0])) - 1] + col
+                except (tk.TclError, IndexError):
+                    off = 0
+                p = bisect.bisect_left(self.ins, off)
+                k = p % n if d > 0 else (p - 1) % n
+            else:
+                k = (cur + d) % n
+            self._focus_k(k)
+            return "break"
+
         def _click(self, i):
             """Clic su una riga: evidenzia la riga corrispondente nell'altro pannello."""
             src, dst = self.texts[i], self.texts[1 - i]
+            if src.tag_ranges("sel"):
+                return                       # sta selezionando del testo: non intervengo
             try:
                 ln, col = (int(x) for x in src.index("insert").split("."))
             except tk.TclError:
@@ -9233,21 +9330,13 @@ if tk is not None:
                     it = res.items[self.by_out[k]] if k >= 0 else None
                     hit = it is not None and it.out_start <= off < max(it.out_end, it.out_start + 1)
                 if hit:
-                    a = self.app
-                    for t in self.texts:
-                        t.tag_remove("focus", "1.0", "end")
-                    p0 = a._tk_index(self.starts[0], it.start), a._tk_index(self.starts[0], it.end)
-                    p1 = a._tk_index(self.starts[1], it.out_start), a._tk_index(self.starts[1], it.out_end)
-                    self.orig.tag_add("focus", *p0)
-                    self.out.tag_add("focus", *p1)
-                    self.orig.see(p0[0])
-                    self.out.see(p1[0])
+                    self._focus_k(k if i == 0 else self.by_out[k])
                     return
-            for t in self.texts:
-                t.tag_remove("focus", "1.0", "end")
-            for t in self.texts:
-                t.tag_add("focus", f"{ln}.0", f"{ln}.end")
-            dst.see(f"{ln}.0")
+            self._clear_line()                   # clic fuori da un dato: toglie l'indicatore
+            if self.app.line_focus.get():        # opzione «Evidenzia la riga» (colore tenue, selezionabile)
+                for t in self.texts:
+                    t.tag_add("focusline", f"{ln}.0", f"{ln}.end")
+                dst.see(f"{ln}.0")
 
         # -- impostazioni
         def _cfg(self):
@@ -9443,6 +9532,7 @@ if tk is not None:
 
         def _highlight(self, res):
             app = self.app
+            self._cur = None
             self.starts = [app._line_starts(res.original), app._line_starts(res.text)]
             self.ins = [it.start for it in res.items]
             self.outs = sorted(it.out_start for it in res.items)
@@ -9465,7 +9555,17 @@ if tk is not None:
         def _text(self):
             return self.out.get("1.0", "end-1c")
 
+        def _guarded(self, action, label):
+            """Come nella finestra principale: verifica finale del report prima di copiare/salvare, se attiva."""
+            if self.app.verify_on.get() and self.result is not None and self._text().strip():
+                self.verify(action, label)
+            else:
+                action()
+
         def copy(self):
+            self._guarded(self._copy_now, "Copia comunque")
+
+        def _copy_now(self):
             t = self._text()
             if t.strip():
                 self.clipboard_clear()
@@ -9473,6 +9573,9 @@ if tk is not None:
                 self.status.set("Report copiato negli appunti.")
 
         def save(self):
+            self._guarded(self._save_now, "Salva comunque")
+
+        def _save_now(self):
             t = self._text()
             if not t.strip():
                 return
@@ -9488,6 +9591,117 @@ if tk is not None:
                 except OSError as e:
                     messagebox.showerror("Errore", str(e), parent=self)
 
+        # -- liste del profilo (usate da VerifyDialog / ReviewWindow, come nella finestra principale)
+        @property
+        def active(self):
+            return self.prof_name
+
+        def add_to_list(self, kind, values, quiet=False, raw=False):
+            vals = [v.strip() for v in values if v and v.strip() and "\n" not in v]
+            if not vals:
+                return 0
+            key = "ignore_values" if kind == "ignore" else "custom_terms"
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
+            txt, added, _dup = merge_lines(self._prof_data()[key], lines)
+            if added:
+                self._set_list(kind, txt)
+                t = self.list_w[kind]
+                t.delete("1.0", "end")
+                t.insert("1.0", txt)
+                self._schedule()
+            if not quiet:
+                self.status.set(f"{added} valore/i aggiunti a «{'Non toccare mai' if kind == 'ignore' else 'Sostituisci sempre'}» "
+                                f"del profilo «{self.prof_name}»" if added else "Gia' presente nella lista")
+            return added
+
+        # -- revisione prima/dopo (stessa finestra della principale)
+        def open_review(self):
+            res = self.result
+            if res is None:
+                self.status.set("Avvia prima l'analisi del pcap.")
+                return
+            if not res.items:
+                messagebox.showinfo("Revisione", "Nessuna sostituzione effettuata.", parent=self)
+                return
+            ix = ChangeIndex()
+            ix.add_chunk(res.original, res)
+            ctx = {"in": TextLines(res.original), "out": TextLines(res.text), "ix": ix,
+                   "title": "Revisione prima/dopo — report pcap"}
+            w = getattr(self, "review_win", None)
+            if w is not None:
+                try:
+                    w.destroy()
+                except tk.TclError:
+                    pass
+            self.review_win = ReviewWindow(self, ctx, self.app._mono())
+
+        # -- verifica finale del report (elenco sospetti, aggiunta alle liste, «Rianonimizza»)
+        def verify(self, action=None, label="Procedi"):
+            t = self._text()
+            if not t.strip() or self.result is None:
+                self.status.set("Niente da verificare: avvia prima l'analisi del pcap.")
+                return
+            opts, custom, ignore, _ = self._params()
+            engine = self.app.engine
+            if len(t) <= LARGE_TEXT:
+                try:
+                    r = engine.verify(text_blocks(t), opts, custom, ignore)
+                except Exception as e:
+                    self._verify_done(None, e, action, label)
+                    return
+                self._verify_done(r, None, action, label)
+                return
+            q, ev = queue.Queue(), threading.Event()
+            self.status.set("Verifico il report…")
+
+            def work():
+                try:
+                    q.put(("done", engine.verify(text_blocks(t), opts, custom, ignore,
+                                                 progress=lambda f: q.put(("p", f)), cancel=ev)))
+                except BaseException as e:
+                    q.put(("err", e))
+            threading.Thread(target=work, daemon=True).start()
+
+            def poll():
+                done = None
+                try:
+                    while True:
+                        k, v = q.get_nowait()
+                        if k == "p":
+                            self.status.set(f"Verifico il report… {v * 100:.0f}%")
+                        else:
+                            done = (k, v)
+                except queue.Empty:
+                    pass
+                if done is None:
+                    self.after(120, poll)
+                else:
+                    self._verify_done(done[1] if done[0] == "done" else None,
+                                      done[1] if done[0] == "err" else None, action, label)
+            self.after(120, poll)
+
+        def _verify_done(self, res, err, action, label):
+            if err is not None:
+                self.status.set(f"Verifica non riuscita ({type(err).__name__}): {err}")
+                if action and messagebox.askyesno("Verifica", "La verifica non e' riuscita.\nProcedo comunque?",
+                                                  parent=self):
+                    action()
+                return
+            findings, trunc, notes = res
+            if not findings:
+                self.status.set("✔ Verifica: nessun dato sospetto nel report." + ("  " + " ".join(notes) if notes else ""))
+                if action:
+                    action()
+                return
+            dlg = VerifyDialog(self, findings, trunc, notes, action is not None, label)
+            self.wait_window(dlg)
+            if dlg.result == "proceed" and action:
+                action()
+            elif dlg.result == "rerun":
+                self.regenerate()
+            else:
+                self.status.set(f"Verifica: {len(findings)} elementi sospetti nel report.")
+
         def ai_find(self):
             if self.result is None:
                 self.status.set("Avvia prima l'analisi del pcap.")
@@ -9500,24 +9714,6 @@ if tk is not None:
                 return
             self.app.ai_scan("review", self._text(), lambda: self.regenerate(), self)
 
-        def verify(self):
-            t = self._text()
-            if not t.strip() or self.result is None:
-                self.status.set("Niente da verificare.")
-                return
-            try:
-                fnd, trunc, notes = self.app.engine.verify(text_blocks(t), self.result.opts)
-            except Exception as e:
-                messagebox.showerror("Verifica", f"{type(e).__name__}: {e}", parent=self)
-                return
-            if not fnd:
-                self.status.set("✔ Verifica: nessun dato sospetto nel report.")
-                messagebox.showinfo("Verifica", "Nessun dato sospetto trovato nel report.", parent=self)
-                return
-            lines = [f"{f.kind}: [{f.cat}] {f.value}  (x{f.count}, riga {f.line + 1})" for f in fnd[:40]]
-            self.status.set(f"Verifica: {len(fnd)} elementi sospetti.")
-            messagebox.showwarning("Verifica", f"{len(fnd)}{'+' if trunc else ''} elementi sospetti:\n\n" +
-                                   "\n".join(lines), parent=self)
     # @module: gui_batch | GUI: finestra «Cartella» (anonimizza tutti i file di una directory con barra e stima dei tempi)
     class BatchWindow(tk.Toplevel):
         def __init__(self, app):
@@ -9628,15 +9824,32 @@ if tk is not None:
             bot.bind("<Configure>", lambda e: dl.configure(wraplength=max(300, e.width - 30)))
             btns = ttk.Frame(bot)
             btns.pack(fill="x", pady=(6, 0))
-            self.go_btn = ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start)
+            self.go_btn = tip(ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start),
+                              "Anonimizza tutti i file elencati nella cartella di output.")
             self.go_btn.pack(side="left")
             self.cancel_btn = ttk.Button(btns, text="Annulla", command=self.cancel, state="disabled")
             self.cancel_btn.pack(side="left", padx=6)
-            self.open_btn = ttk.Button(btns, text="📂 Apri cartella di output", command=self.open_out, state="disabled")
-            self.open_btn.pack(side="left")
-            ttk.Button(btns, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
-            ttk.Button(btns, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left")
-            ttk.Checkbutton(btns, text="Salva la sessione al termine", variable=app.sess_auto).pack(side="left", padx=8)
+            ttk.Separator(btns, orient="vertical").pack(side="left", fill="y", padx=6)
+            self.chk_btn = ttk.Menubutton(btns, text="🔍 Controlla i risultati ▾", state="disabled")
+            cm = tk.Menu(self.chk_btn, tearoff=0)
+            cm.add_command(label="Verifica il file selezionato", command=self.verify_selected)
+            cm.add_command(label="Verifica TUTTI i file prodotti (anche i pcap)", command=self.verify_all)
+            cm.add_separator()
+            cm.add_command(label="Apri il file selezionato", command=self.open_selected)
+            self.chk_btn["menu"] = cm
+            tip(self.chk_btn, "Cerca dati sensibili rimasti nei file prodotti. Doppio clic su un file = verifica.")
+            self.chk_btn.pack(side="left")
+            self.open_btn = ttk.Button(btns, text="📂 Apri output", command=self.open_out, state="disabled")
+            self.open_btn.pack(side="left", padx=6)
+            mb = ttk.Menubutton(btns, text="⋯ Altro ▾")
+            om = tk.Menu(mb, tearoff=0)
+            om.add_command(label="Sessioni salvate…", command=app.open_sessions)
+            om.add_command(label="Ripristina una risposta dell'IA…", command=app.open_restore)
+            om.add_separator()
+            om.add_checkbutton(label="Salva la sessione al termine", variable=app.sess_auto)
+            mb["menu"] = om
+            mb.pack(side="left")
+            self.tree.bind("<Double-1>", lambda e: self.verify_selected())
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
@@ -9910,6 +10123,8 @@ if tk is not None:
             self.go_btn.configure(state="disabled")
             self.cancel_btn.configure(state="normal")
             self.open_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            self.verify_res = {}
             self.t0 = time.time()
             self.total = sum(max(1, it.size) for it in todo)
             self.meter = EtaMeter(self.total)
@@ -9998,6 +10213,189 @@ if tk is not None:
         def nfiles(self):
             return sum(1 for it in self.items if it.kind != "binary")
 
+        # -- verifica / revisione dei file prodotti (testi e report pcap)
+        @property
+        def active(self):
+            return self.prof_name
+
+        def add_to_list(self, kind, values, quiet=False, raw=False):
+            """Usata da VerifyDialog: aggiunge alle liste del profilo scelto in questa finestra."""
+            vals = [v.strip() for v in values if v and v.strip() and "\n" not in v]
+            if not vals:
+                return 0
+            key = "ignore_values" if kind == "ignore" else "custom_terms"
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
+            txt, added, _dup = merge_lines(self._pdata()[key], lines)
+            if added:
+                self._store(key, txt)
+                self._load_profile()
+            return added
+
+        def _out_of(self, iid):
+            inf = self.row_info.get(iid) or {}
+            out = inf.get("out")
+            if inf and out and os.path.exists(out) and inf.get("counts") is not None and \
+                    any(r[1] == "ok" and r[2] is inf for r in getattr(self, "results", [])):
+                return out
+            return None
+
+        def verify_selected(self):
+            if self.running:
+                return
+            sel = self.tree.selection()
+            if not sel:
+                self.info.set("Seleziona nell'elenco un file gia' elaborato.")
+                return
+            out = self._out_of(sel[0])
+            if not out:
+                self.info.set("Questo file non e' stato prodotto (saltato, errore o non ancora elaborato).")
+                return
+            cached = self.verify_res.get(sel[0]) if hasattr(self, "verify_res") else None
+            if cached is not None:
+                self._show_findings(sel[0], cached)
+                return
+            self._run_verify([sel[0]], open_after=sel[0])
+
+        def verify_all(self):
+            if self.running:
+                return
+            ids = [i for i in self.tree.get_children() if self._out_of(i)]
+            if not ids:
+                self.info.set("Nessun file prodotto da verificare: avvia prima l'anonimizzazione.")
+                return
+            self._run_verify(ids)
+
+        def open_selected(self):
+            sel = self.tree.selection()
+            out = self._out_of(sel[0]) if sel else None
+            if out:
+                self._os_open(out)
+
+        def _run_verify(self, ids, open_after=None):
+            opts, custom, ignore, _ = self._params()
+            if not hasattr(self, "verify_res"):
+                self.verify_res = {}
+            self.running = True
+            self.go_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            q, ev, engine = queue.Queue(), threading.Event(), self.app.engine
+            self.cancel_ev = ev
+            self.cancel_btn.configure(state="normal")
+            work = [(i, self._out_of(i)) for i in ids]
+
+            def run():
+                try:
+                    for k, (iid, path) in enumerate(work):
+                        q.put(("start", k, iid))
+                        r = engine.verify(open_text_source(path)[0], opts, custom, ignore, cancel=ev)
+                        q.put(("res", iid, r))
+                    q.put(("done", None, None))
+                except BaseException as e:
+                    q.put(("done", e, None))
+            threading.Thread(target=run, daemon=True).start()
+            total = len(work)
+
+            def poll():
+                fin = None
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        if m[0] == "start":
+                            self.info.set(f"Verifico il file {m[1] + 1} di {total}: {self.tree.item(m[2], 'text')}…")
+                            self.prog.configure(value=100.0 * m[1] / max(1, total))
+                        elif m[0] == "res":
+                            self.verify_res[m[1]] = m[2]
+                            n = len(m[2][0])
+                            base = self.tree.set(m[1], "stato").split(" · verifica")[0]
+                            self.tree.set(m[1], "stato", base + (f" · verifica: {n} sospetti" if n else " · verifica: pulito"))
+                            self.tree.item(m[1], tags=("err",) if n else ("ok",))
+                        elif m[0] == "done":
+                            fin = m
+                except queue.Empty:
+                    pass
+                if fin is None:
+                    self.after(150, poll)
+                    return
+                self.running = False
+                self.go_btn.configure(state="normal")
+                self.chk_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                self.prog.configure(value=100)
+                if isinstance(fin[1], Cancelled):
+                    self.info.set("Verifica annullata.")
+                    return
+                if fin[1] is not None:
+                    self.info.set(f"Verifica non riuscita: {type(fin[1]).__name__}: {fin[1]}")
+                    return
+                bad = [i for i in ids if i in self.verify_res and self.verify_res[i][0]]
+                self.info.set(f"Verifica: {len(bad)} file su {total} con elementi sospetti — doppio clic su un file "
+                              "per rivederli." if bad else f"✔ Verifica: nessun dato sospetto in {total} file.")
+                if open_after and open_after in self.verify_res and self.verify_res[open_after][0]:
+                    self._show_findings(open_after, self.verify_res[open_after])
+            self.after(100, poll)
+
+        def _show_findings(self, iid, res):
+            findings, trunc, notes = res
+            name = self.tree.item(iid, "text")
+            if not findings:
+                self.info.set(f"✔ {name}: nessun dato sospetto.")
+                return
+            dlg = VerifyDialog(self, findings, trunc, notes, False, "",
+                               head=f"⚠ {len(findings)}{'+' if trunc else ''} elementi sospetti in «{name}»",
+                               intro="Seleziona le righe e scegli cosa fare: le liste del profilo scelto in questa finestra "
+                                     "vengono aggiornate. Poi «Rianonimizza» rifa' solo questo file.")
+            self.wait_window(dlg)
+            if dlg.result == "rerun":
+                self._rerun_item(iid)
+
+        def _rerun_item(self, iid):
+            """Rianonimizza SOLO il file scelto (sovrascrivendo l'output) con le liste aggiornate, poi lo riverifica."""
+            k = next((i for i, v in self.rows.items() if v == iid), None)
+            if k is None or self.running:
+                return
+            it = self.items[k]
+            opts, custom, ignore, pcap_cfg = self._params()
+            exe = find_tshark(self.app.tshark_path)
+            q, ev, engine, dst = queue.Queue(), threading.Event(), self.app.engine, self.dst_var.get().strip()
+            self.running, self.cancel_ev = True, ev
+            self.go_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            self.cancel_btn.configure(state="normal")
+            self.info.set(f"Rianonimizzo «{it.rel}»…")
+            self.verify_res.pop(iid, None)
+
+            def run():
+                try:
+                    res = batch_run(engine, [it], dst, opts, custom, ignore, False, pcap_cfg, exe, True, False, ev,
+                                    lambda *a: None)
+                    q.put((res, None))
+                except BaseException as e:
+                    q.put((None, e))
+            threading.Thread(target=run, daemon=True).start()
+
+            def poll():
+                try:
+                    res, err = q.get_nowait()
+                except queue.Empty:
+                    self.after(200, poll)
+                    return
+                self.running = False
+                self.go_btn.configure(state="normal")
+                self.chk_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                if err is not None or not res:
+                    self.info.set(f"Rianonimizzazione non riuscita: {err}")
+                    return
+                _it, status, inf = res[0]
+                self.row_info[iid] = inf
+                self.results = [r for r in self.results if r[0] is not it] + [(it, status, inf)]
+                self.tree.set(iid, "stato", "completato (rianonimizzato)" if status == "ok" else status)
+                self.tree.set(iid, "sost", f"{sum(inf['counts'].values()):,}" if status == "ok" else "")
+                self.verify_selected_after = iid
+                self.tree.selection_set(iid)
+                self._run_verify([iid], open_after=iid)
+            self.after(200, poll)
+
         def _finish(self, res, err):
             app = self.app
             app.busy = False
@@ -10005,6 +10403,8 @@ if tk is not None:
             self.go_btn.configure(state="normal")
             self.cancel_btn.configure(state="disabled")
             self.open_btn.configure(state="normal")
+            self.chk_btn.configure(state="normal")
+            self.verify_res = {}
             elapsed = time.time() - self.t0
             results = res if res is not None else self.results
             done_ok = sum(1 for _, st, _ in results if st == "ok")
@@ -10037,7 +10437,9 @@ if tk is not None:
                 self.eta.set(f"Output: {self.dst_var.get()}  ·  {msg}")
 
         def open_out(self):
-            d = self.dst_var.get()
+            self._os_open(self.dst_var.get())
+
+        def _os_open(self, d):
             try:
                 if sys.platform.startswith("win"):
                     os.startfile(d)
@@ -10075,6 +10477,7 @@ if tk is not None:
             self.persist = tk.BooleanVar(value=True)
             self.restore_numbers = tk.BooleanVar(value=True)
             self.verify_on = tk.BooleanVar(value=True)
+            self.line_focus = tk.BooleanVar(value=False)    # clic fuori da un dato: evidenzia la riga (tenue)
             self.sess_auto = tk.BooleanVar(value=True)       # salva la sessione al termine di PCAP/cartelle
             self.sess_encrypt = tk.BooleanVar(value=False)
             self.session_pw = None                           # password in memoria (mai su disco)
@@ -10109,6 +10512,11 @@ if tk is not None:
             # indicatore del "corrispondente" (clic su un dato): sopra a tutto
             t.tag_configure("focus", background="#ffd54f", foreground="black", underline=True,
                             relief="solid", borderwidth=2)
+            t.tag_configure("focusline", background="#fff3c4")      # riga cliccata (modo opzionale, tenue)
+            try:
+                t.tag_raise("sel")           # la selezione resta sempre visibile (anche sopra ai colori)
+            except tk.TclError:
+                pass
             return t
 
         def _build(self):
@@ -10165,7 +10573,11 @@ if tk is not None:
                 "Anonimizza in blocco tutti i file di una cartella.").pack(side="left", padx=(4, 0))
             tip(menu_btn(bar, "⋯ Altro", [
                 ("Mantieni la stessa mappatura tra un'esecuzione e l'altra", self.persist, lambda: None),
+                ("Evidenzia la riga al clic fuori da un dato", self.line_focus, lambda: None),
                 ("Azzera la mappatura (nuovi dati finti)", self.reset_map),
+                None,
+                ("Ripristina una risposta dell'IA…", self.open_restore),
+                ("Sessioni salvate…", self.open_sessions),
                 None,
                 ("Guida rapida…", self.show_guide)]),
                 "Mappatura, azzeramento e guida.").pack(side="right")
@@ -10174,7 +10586,7 @@ if tk is not None:
                 "④ incolla la risposta nella scheda «Ripristina risposta AI» per riavere i dati originali."))
             self.guide_lbl.pack(fill="x")
 
-            body = ttk.PanedWindow(self, orient="horizontal")
+            body = self.body = ttk.PanedWindow(self, orient="horizontal")
             body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
 
             # opzioni
@@ -10365,6 +10777,9 @@ if tk is not None:
                 side="left", fill="x", expand=True)
             self.prog = ttk.Progressbar(sb, length=200, maximum=100, mode="determinate")
             self.cancel_btn = ttk.Button(sb, text="Annulla", command=self._cancel_job)
+            self._build_task_card()
+            self.inp_preview = None    # percorso del file di cui il riquadro mostra solo l'anteprima
+            self._ix_sig, self._ix_in, self._ix_cur = None, True, None
 
         # -- azioni --------------------------------------------------------------
         def _build_number_options(self, parent):
@@ -10440,6 +10855,13 @@ if tk is not None:
             return i if off < max(it.end if side == "in" else it.out_end, keys[i] + 1) else None
 
         def _ctx_value(self, side, e):
+            ix = None if self.nav else self._ix_ready()
+            if ix is not None:
+                w = self.inp if side == "in" else self.out
+                k, _pos = self._ix_at(ix, side, w, e)
+                if k is not None and getattr(self, "_ix_in", True):
+                    a = f"{ix.in_line[k] + 1}.{ix.in_col[k]}"
+                    return self.inp.get(a, f"{ix.in_line[k] + 1}.{ix.in_col[k] + ix.in_len[k]}") or None
             i = self._item_at(side, e)
             if i is not None:
                 return self.nav["items"][i].orig
@@ -10603,6 +11025,7 @@ if tk is not None:
                     "restore_numbers": self.restore_numbers.get(),
                     "verify_before_copy": self.verify_on.get(),
                     "session_auto": self.sess_auto.get(), "session_encrypt": self.sess_encrypt.get(),
+                    "line_focus": self.line_focus.get(),
                     "autosave": self.autosave.get(), "geometry": self.geometry(),
                     "tshark_path": self.tshark_path, "local_ai": self.llm_cfg}
 
@@ -10623,7 +11046,7 @@ if tk is not None:
             for var, key in ((self.persist, "persist_mapping"), (self.autosave, "autosave"),
                              (self.restore_numbers, "restore_numbers"),
                              (self.verify_on, "verify_before_copy"), (self.sess_auto, "session_auto"),
-                             (self.sess_encrypt, "session_encrypt")):
+                             (self.sess_encrypt, "session_encrypt"), (self.line_focus, "line_focus")):
                 if isinstance(cfg.get(key), bool):
                     var.set(cfg[key])
             geo = cfg.get("geometry")
@@ -10805,9 +11228,64 @@ if tk is not None:
             self._write_config()
             self.destroy()
 
+        # -- schermata di avanzamento (caricamento / anonimizzazione di testi e file grandi) --------
+        def _build_task_card(self):
+            c = tk.Frame(self, bg=THEME["bg"])
+            inner = tk.Frame(c, bg=THEME["bg"])
+            inner.place(relx=0.5, rely=0.42, anchor="center")
+            self.tc_title = ttk.Label(inner, text="", style="Title.TLabel", wraplength=560, justify="center")
+            self.tc_title.pack(pady=(0, 6))
+            self.tc_info = ttk.Label(inner, text="", style="Muted.TLabel", wraplength=560, justify="center")
+            self.tc_info.pack(pady=(0, 12))
+            self.tc_bar = ttk.Progressbar(inner, mode="determinate", length=460, maximum=100)
+            self.tc_bar.pack(pady=(0, 8))
+            self.tc_pct = ttk.Label(inner, text="", style="Title.TLabel")
+            self.tc_pct.pack()
+            self.tc_time = ttk.Label(inner, text="", style="Muted.TLabel")
+            self.tc_time.pack(pady=(2, 10))
+            ttk.Button(inner, text="Annulla", command=self._cancel_job).pack()
+            self._task_card, self._tc_on, self._tc_t0, self._tc_det = c, False, 0.0, True
+
+        def _tc_show(self, title, info, determinate):
+            self.tc_title.configure(text=title)
+            self.tc_info.configure(text=info or "")
+            self._tc_t0, self._tc_det, self._tc_on = time.time(), determinate, True
+            self.tc_bar.stop()
+            self.tc_bar.configure(mode="determinate" if determinate else "indeterminate", value=0)
+            self.tc_pct.configure(text="0%" if determinate else "in corso…")
+            self.tc_time.configure(text="")
+            self._task_card.place(in_=self.body, relx=0, rely=0, relwidth=1, relheight=1)
+            self._task_card.lift()
+            if not determinate:
+                self.tc_bar.start(12)
+
+        def _tc_update(self, frac=None, phase=None):
+            if not self._tc_on:
+                return
+            el = time.time() - self._tc_t0
+            txt = f"trascorso {int(el // 60)}:{int(el % 60):02d}"
+            if self._tc_det and frac is not None:
+                f = max(0.0, min(1.0, frac))
+                self.tc_bar.configure(value=f * 100)
+                self.tc_pct.configure(text=f"{f * 100:.0f}%")
+                if f > 0.04 and el > 3:
+                    rest = el * (1 - f) / f
+                    txt += f"  ·  restano circa {int(rest // 60)}:{int(rest % 60):02d}"
+            if phase:
+                self.tc_info.configure(text=phase)
+            self.tc_time.configure(text=txt)
+
+        def _tc_hide(self):
+            if self._tc_on:
+                self.tc_bar.stop()
+                self._task_card.place_forget()
+                self._tc_on = False
+
         # -- elaborazione in background: la finestra resta reattiva -------------------
         def _set_busy(self, busy, determinate=True):
             self.busy = busy
+            if not busy:
+                self._tc_hide()
             if busy:
                 self.prog.configure(mode="determinate" if determinate else "indeterminate", value=0)
                 self.prog.pack(side="right", padx=(6, 8), pady=2)
@@ -10825,12 +11303,15 @@ if tk is not None:
                 self.cancel_ev.set()
                 self.status.set("Annullamento in corso…")
 
-        def _run_task(self, label, func, finish, determinate):
+        def _run_task(self, label, func, finish, determinate, card=None):
             """Esegue func(progress, cancel) in un thread; finish(risultato, errore) gira
-            poi nel thread della GUI (gli unici a toccare i widget)."""
+            poi nel thread della GUI (gli unici a toccare i widget). card: testo di dettaglio ->
+            mostra la schermata di avanzamento con percentuale."""
             self.cancel_ev = threading.Event()
             ev, q = self.cancel_ev, queue.Queue()
             self._set_busy(True, determinate)
+            if card is not None:
+                self._tc_show(label, card, determinate)
             self.status.set(f"{label}…")
 
             def work():
@@ -10853,6 +11334,7 @@ if tk is not None:
             except queue.Empty:
                 pass
             if done is None:
+                self._tc_update(last if determinate else None)
                 if last is not None and determinate and not self.cancel_ev.is_set():
                     self.prog.configure(value=last * 100)
                     self.status.set(f"{label}… {last * 100:.0f}%")
@@ -10924,6 +11406,7 @@ if tk is not None:
         def _apply_result(self, res, text):
             for g in GROUP_COLOR:
                 self.inp.tag_remove(g, "1.0", "end")
+            self._ix_sig = None
             self._show_output(res.text)
             si, so = self._line_starts(text), self._line_starts(res.text)
             idx_in, idx_out, counts = {}, {}, Counter()
@@ -10960,37 +11443,124 @@ if tk is not None:
             return bool(n) and self.out_full is None and \
                 self.inp.get("1.0", "end-1c") == n["text"] and self.out.get("1.0", "end-1c") == n["out"]
 
-        def _nav_click(self, side, event):
-            if not self.nav:
+        # -- testi/file grandi: stesso «clic = corrispondente» tramite l'indice delle sostituzioni ----
+        def _ix_ready(self):
+            ctx, sig = self.review_ctx, getattr(self, "_ix_sig", None)
+            if self.nav or not ctx or "ix" not in ctx or sig is None:
+                return None
+            if sig != (self.inp.index("end-1c"), self.out.index("end-1c")):
+                return None
+            return ctx["ix"]
+
+        @staticmethod
+        def _ix_keys(ix, side):
+            cache = ix.__dict__.setdefault("_kc", {})
+            if side not in cache:
+                keys = [(l << 24) | min(c, 0xFFFFFF) for l, c in zip(getattr(ix, side + "_line"),
+                                                                    getattr(ix, side + "_col"))]
+                perm = None
+                srt = sorted(keys)
+                if srt != keys:
+                    perm = sorted(range(len(keys)), key=keys.__getitem__)
+                    keys = srt
+                cache[side] = (keys, perm)
+            return cache[side]
+
+        def _ix_at(self, ix, side, widget, event):
+            """(k, pos) della sostituzione sotto il clic, oppure (None, None)."""
+            if side == "in" and not getattr(self, "_ix_in", True):
+                return None, None
+            line, col = (int(v) for v in widget.index(f"@{event.x},{event.y}").split("."))
+            keys, perm = self._ix_keys(ix, side)
+            i = bisect.bisect_right(keys, ((line - 1) << 24) | min(col, 0xFFFFFF)) - 1
+            if i < 0:
+                return None, None
+            k = perm[i] if perm else i
+            c0, ln = getattr(ix, side + "_col")[k], getattr(ix, side + "_len")[k]
+            if getattr(ix, side + "_line")[k] != line - 1 or not (c0 <= col < c0 + max(ln, 1)):
+                return None, None
+            return k, i
+
+        def _ix_focus(self, ix, k, pos):
+            self._clear_line()
+            self._ix_cur = pos
+            nin = int(self.inp.index("end-1c").split(".")[0])
+            nout = int(self.out.index("end-1c").split(".")[0])
+            a = f"{ix.in_line[k] + 1}.{ix.in_col[k]}"
+            b = f"{ix.in_line[k] + 1}.{ix.in_col[k] + ix.in_len[k]}"
+            c = f"{ix.out_line[k] + 1}.{ix.out_col[k]}"
+            d = f"{ix.out_line[k] + 1}.{ix.out_col[k] + ix.out_len[k]}"
+            orig = fake = None
+            if getattr(self, "_ix_in", True) and ix.in_line[k] + 1 <= nin:
+                self.inp.tag_add("focus", a, b)
+                self.inp.see(a)
+                orig = self.inp.get(a, b)
+            if ix.out_line[k] + 1 <= nout:
+                self.out.tag_add("focus", c, d)
+                self.out.see(c)
+                fake = self.out.get(c, d)
+            try:
+                self.right_nb.select(0)
+            except tk.TclError:
+                pass
+            short = lambda v: "…" if v is None else (v if len(v) <= 60 else v[:57] + "…")
+            tail = "" if fake is not None else "  (il corrispondente e' fuori dall'anteprima: usa «🔍 Revisione»)"
+            self.status.set(f"«{short(orig)}» → «{short(fake)}»{tail}   (F3 / Maiusc+F3: successivo / precedente)")
+
+        def _focus_line(self, side, event):
+            """Clic fuori da un dato: toglie l'indicatore; con l'opzione «Evidenzia la riga» colora la riga (tenue)."""
+            self._clear_line()
+            if not self.line_focus.get():
                 return
+            w0 = self.inp if side == "in" else self.out
+            try:
+                ln = int(w0.index(f"@{event.x},{event.y}").split(".")[0])
+            except tk.TclError:
+                return
+            for w in (self.inp, self.out):
+                w.tag_add("focusline", f"{ln}.0", f"{ln}.end")
+            (self.out if side == "in" else self.inp).see(f"{ln}.0")
+
+        def _clear_line(self):
+            for w in (self.inp, self.out):
+                w.tag_remove("focus", "1.0", "end")
+                w.tag_remove("focusline", "1.0", "end")
+
+        def _nav_click(self, side, event):
             w0 = self.inp if side == "in" else self.out
             sel = w0.tag_ranges("sel")
             if sel and str(sel[0]) != str(sel[1]):
                 return                       # sta selezionando del testo: non intervengo
-            if not self._nav_valid():
-                self.nav = None
-                return
             n = self.nav
+            if n and not self._nav_valid():
+                self.nav = n = None
+            ix = None if n else self._ix_ready()
+            if not n and ix is None:
+                return
+            if ix is not None:
+                k, pos = self._ix_at(ix, side, w0, event)
+                if k is not None:
+                    self._ix_focus(ix, k, pos)
+                else:
+                    self._focus_line(side, event)
+                return
             w, starts = (self.inp, n["si"]) if side == "in" else (self.out, n["so"])
             off = self._nav_offset(w, starts, event)
-            if off is None:
-                return
             keys = n["ins"] if side == "in" else n["outs"]
-            i = bisect.bisect_right(keys, off) - 1
-            if i < 0:
-                return
-            it = n["items"][i]
-            end = it.end if side == "in" else it.out_end
-            if off >= max(end, keys[i] + 1):
-                return
-            self._focus_item(i)
+            i = bisect.bisect_right(keys, off) - 1 if off is not None else -1
+            if i >= 0:
+                it = n["items"][i]
+                end = it.end if side == "in" else it.out_end
+                if off < max(end, keys[i] + 1):
+                    self._focus_item(i)
+                    return
+            self._focus_line(side, event)
 
         def _focus_item(self, i):
             n = self.nav
             it = n["items"][i]
             n["cur"] = i
-            for w in (self.inp, self.out):
-                w.tag_remove("focus", "1.0", "end")
+            self._clear_line()
             a, b = self._tk_index(n["si"], it.start), self._tk_index(n["si"], it.end)
             c, d = self._tk_index(n["so"], it.out_start), self._tk_index(n["so"], it.out_end)
             self.inp.tag_add("focus", a, b)
@@ -11006,6 +11576,26 @@ if tk is not None:
             self.status.set(f"{i + 1}/{len(n['items'])}  «{o}» → «{f}»   (F3 / Maiusc+F3: successivo / precedente)")
 
         def _nav_step(self, d):
+            ix = None if self.nav else self._ix_ready()
+            if ix is not None:
+                keys, perm = self._ix_keys(ix, "in")
+                nin = int(self.inp.index("end-1c").split(".")[0])
+                vis = bisect.bisect_left(keys, nin << 24)          # voci con riga visibile nel riquadro
+                if vis == 0 or not getattr(self, "_ix_in", True):
+                    return "break"
+                cur = getattr(self, "_ix_cur", None)
+                if cur is None:
+                    try:
+                        ln, col = (int(v) for v in self.inp.index("insert").split("."))
+                    except tk.TclError:
+                        ln, col = 1, 0
+                    p = bisect.bisect_left(keys, ((ln - 1) << 24) | min(col, 0xFFFFFF))
+                    i = p if d > 0 else p - 1
+                else:
+                    i = cur + d
+                i %= vis
+                self._ix_focus(ix, perm[i] if perm else i, i)
+                return "break"
             if not self.nav or not self._nav_valid() or not self.nav["items"]:
                 return "break"
             n = self.nav
@@ -11030,6 +11620,12 @@ if tk is not None:
             if not text.strip():
                 self.status.set("Nessun testo da anonimizzare.")
                 return
+            if self.inp_preview:
+                src, self.inp_preview = self.inp_preview, None
+                if messagebox.askyesno("Anteprima di un file", "Il riquadro contiene solo l'ANTEPRIMA di:\n"
+                                       f"{src}\n\nAnonimizzare il file intero?\n(No = anonimizza solo l'anteprima)"):
+                    self.anonymize_file(src)
+                    return
             scope = None
             if selection_only:
                 sel = self._tag_offsets("sel")
@@ -11057,7 +11653,42 @@ if tk is not None:
                 self._apply_result(res, text)
                 if copy:
                     self.copy_out()
-            self._run_task("Anonimizzo", func, finish, determinate=False)
+            self._run_task("Anonimizzo", func, finish, determinate=False,
+                           card=(f"{len(text):,} caratteri" if len(text) > 150_000 else None))
+
+        def _highlight_ix(self, ix, in_widget=True, out_lines=None, cap=20000):
+            """Evidenzia, con l'indice delle sostituzioni, solo cio' che e' mostrato (entro `cap` voci per lato)."""
+            for g in GROUP_COLOR:
+                self.inp.tag_remove(g, "1.0", "end")
+                self.out.tag_remove(g, "1.0", "end")
+            self._ix_sig = (self.inp.index("end-1c"), self.out.index("end-1c"))
+            self._ix_in, self._ix_cur = in_widget, None
+            n = len(ix)
+            if n == 0:
+                return 0
+            if out_lines is None:
+                out_lines = int(self.out.index("end-1c").split(".")[0])
+            for side, w, ok in (("in", self.inp, in_widget), ("out", self.out, True)):
+                if not ok:
+                    continue
+                ln = getattr(ix, side + "_line")
+                col = getattr(ix, side + "_col")
+                ln_len = getattr(ix, side + "_len")
+                limit = int(w.index("end-1c").split(".")[0]) if side == "in" else out_lines
+                per = {}
+                shown = 0
+                order = range(n) if side == "in" else sorted(range(n), key=lambda k: ix.out_line[k])
+                for k in order:
+                    if ln[k] >= limit or shown >= cap:
+                        if side == "in" and ln[k] >= limit:
+                            continue
+                        break
+                    name = GROUP_KEYS[ix.grp[k]]
+                    per.setdefault(name, []).extend((f"{ln[k] + 1}.{col[k]}", f"{ln[k] + 1}.{col[k] + ln_len[k]}"))
+                    shown += 1
+                for name, idx in per.items():
+                    w.tag_add(name, *idx)
+            return min(n, cap)
 
         def _anonymize_large(self, text, copy=False):
             """Testi molto grandi: a blocchi, con barra di avanzamento, senza evidenziazione."""
@@ -11085,11 +11716,14 @@ if tk is not None:
                 self.last_file = None
                 self.review_ctx = ctx
                 self._refresh_map()
-                self.status.set("(testo grande: evidenziazione solo nella revisione → «🔍 Revisione»)  " +
-                                self._counts_text(counts))
+                hl = self._highlight_ix(ctx["ix"], in_widget=bool(self.inp.get("1.0", "1.1").strip()))
+                self.status.set(f"(testo grande: evidenziate le prime {hl:,} sostituzioni visibili; tutto in "
+                                "«🔍 Revisione»)  " + self._counts_text(counts))
                 if copy:
                     self.copy_out()
-            self._run_task("Anonimizzo a blocchi", func, finish, determinate=True)
+            self.inp_preview = None
+            self._run_task("Anonimizzo a blocchi", func, finish, determinate=True,
+                           card=f"{len(text):,} caratteri")
 
         def anonymize_file(self, path=None):
             """File -> file, senza caricarlo nelle caselle di testo (consigliato oltre ~2 MB)."""
@@ -11154,6 +11788,8 @@ if tk is not None:
                 self.nav = None
                 self.last_file = dst
                 msg = self._counts_text(counts)
+                if ctx:
+                    self._preview_file_result(path, dst, ctx, enc)
                 self.status.set(f"Fatto → {dst}   |   {msg}")
                 if ctx:
                     ctx["out"].path = dst
@@ -11167,7 +11803,31 @@ if tk is not None:
                 else:
                     messagebox.showinfo("Completato", f"File anonimizzato salvato in:\n{dst}\n\n{msg}\n\n{note}"
                                         + ("" if ctx else "\n\n(Revisione prima/dopo disponibile solo per file UTF-8.)"))
-            self._run_task("Anonimizzo il file", func, finish, determinate=True)
+            try:
+                fsz = os.path.getsize(path) / 1e6
+            except OSError:
+                fsz = 0
+            self._run_task("Anonimizzo il file", func, finish, determinate=True,
+                           card=f"{os.path.basename(path)} · {fsz:.1f} MB")
+
+        def _preview_file_result(self, src, dst, ctx, enc):
+            """Mostra nei riquadri l'anteprima (primi PREVIEW_CHARS) di originale e anonimizzato, evidenziata."""
+            try:
+                with open(src, "r", encoding=enc, errors="replace", newline=None) as f:
+                    a = f.read(PREVIEW_CHARS)
+                with open(dst, "r", encoding=enc, errors="replace", newline=None) as f:
+                    b = f.read(PREVIEW_CHARS)
+            except OSError:
+                return
+            note = f"\n\n… [ANTEPRIMA: primi {PREVIEW_CHARS:,} caratteri del file; l'originale e il risultato completi sono su disco] …"
+            self.inp.delete("1.0", "end")
+            self.inp.insert("1.0", a + (note if len(a) >= PREVIEW_CHARS else ""))
+            self.out.config(state="normal")
+            self.out.delete("1.0", "end")
+            self.out.insert("1.0", b + (note if len(b) >= PREVIEW_CHARS else ""))
+            self.out_full = None
+            self.inp_preview = src if (len(a) >= PREVIEW_CHARS or len(b) >= PREVIEW_CHARS) else None
+            self._highlight_ix(ctx["ix"], out_lines=b.count("\n") + 1)
 
         def open_batch(self):
             w = self.batch_win
@@ -11410,10 +12070,60 @@ if tk is not None:
                 if ans:
                     self.anonymize_file(p)
                     return
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                data = f.read()
-            self.inp.delete("1.0", "end")
-            self.inp.insert("1.0", data)
+            self._load_into_editor(p, size)
+
+        def _load_into_editor(self, p, size):
+            """Legge il file a blocchi (thread) e lo inserisce nel riquadro a pezzi, con schermata di avanzamento."""
+            if self.busy:
+                return
+            name = f"{os.path.basename(p)} · {size / 1e6:.1f} MB"
+
+            def func(progress, cancel):
+                import codecs
+                dec, parts, done = codecs.getincrementaldecoder("utf-8")("replace"), [], 0
+                with open(p, "rb") as f:
+                    while True:
+                        blk = f.read(1 << 22)
+                        if not blk:
+                            break
+                        if cancel.is_set():
+                            raise Cancelled()
+                        parts.append(dec.decode(blk))
+                        done += len(blk)
+                        progress(0.5 * done / max(1, size))
+                parts.append(dec.decode(b"", final=True))
+                return "".join(parts)
+
+            def finish(data, err):
+                if err is not None:
+                    self._job_error(err)
+                    return
+                self.inp_preview = None
+                self.inp.delete("1.0", "end")
+                total, pos, step = len(data), 0, 1_000_000
+                self._set_busy(True, True)
+                self._tc_show("Carico nel riquadro", name, True)
+                self.cancel_ev = threading.Event()
+
+                def tick():
+                    nonlocal pos
+                    if self.cancel_ev.is_set():
+                        self._set_busy(False)
+                        self.status.set("Caricamento annullato (testo parziale nel riquadro).")
+                        return
+                    self.inp.insert("end", data[pos:pos + step])
+                    pos += step
+                    self._tc_update(0.5 + 0.5 * min(1.0, pos / max(1, total)))
+                    self.prog.configure(value=(0.5 + 0.5 * min(1.0, pos / max(1, total))) * 100)
+                    if pos < total:
+                        self.after(1, tick)
+                    else:
+                        self._set_busy(False)
+                        self.inp.see("1.0")
+                        self.status.set(f"Caricato: {os.path.basename(p)} ({total:,} caratteri). "
+                                        "Premi «▶ Anonimizza» per procedere.")
+                self.after(1, tick)
+            self._run_task("Leggo il file", func, finish, determinate=True, card=name)
 
         def save_out(self):
             self._guarded(self._save_out_now, "Salva comunque")
@@ -11429,6 +12139,7 @@ if tk is not None:
                 w.delete("1.0", "end")
             self.out_full = None
             self.nav = None
+            self._ix_sig = None
             self.last_file = None
             self.review_ctx = None
             self.status.set("Pulito.")

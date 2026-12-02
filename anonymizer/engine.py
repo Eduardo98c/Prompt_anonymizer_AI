@@ -655,8 +655,8 @@ class Anonymizer:
         """True se value e' un falso (o fatto di soli falsi) generato in questa sessione."""
         known = self.faker.reverse
         low = value.lower()
-        if low in known:
-            return True
+        if low in known or low in ("example.com", "example.org", "example.net"):
+            return True          # dominio fisso usato dai falsi (email / host)
         toks = [t.lower() for t in RE_WORD.findall(value) if len(t) >= 2]
         toks = [t for t in toks if t not in PARTICLES]
         return bool(toks) and all(t in known for t in toks)

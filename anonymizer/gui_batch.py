@@ -16,9 +16,11 @@ from .config import sanitize_profile
 from .constants import DEFAULT_OPTS, OPTIONS, THEME
 from .pcap_defs import PCAP_CHOICES, PCAP_FIELD_LABELS, sanitize_pcap
 from .pcap_tshark import find_tshark
-from .textio import Cancelled
+from .terms import format_terms, merge_lines
+from .textio import Cancelled, open_text_source
 if tk is not None:
-    from .gui_theme import gradient_strip
+    from .gui_dialogs import VerifyDialog
+    from .gui_theme import gradient_strip, tip
 
 if tk is not None:
 
@@ -131,15 +133,32 @@ if tk is not None:
             bot.bind("<Configure>", lambda e: dl.configure(wraplength=max(300, e.width - 30)))
             btns = ttk.Frame(bot)
             btns.pack(fill="x", pady=(6, 0))
-            self.go_btn = ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start)
+            self.go_btn = tip(ttk.Button(btns, text="▶ Avvia", style="Accent.TButton", command=self.start),
+                              "Anonimizza tutti i file elencati nella cartella di output.")
             self.go_btn.pack(side="left")
             self.cancel_btn = ttk.Button(btns, text="Annulla", command=self.cancel, state="disabled")
             self.cancel_btn.pack(side="left", padx=6)
-            self.open_btn = ttk.Button(btns, text="📂 Apri cartella di output", command=self.open_out, state="disabled")
-            self.open_btn.pack(side="left")
-            ttk.Button(btns, text="🗂 Sessioni…", command=app.open_sessions).pack(side="left", padx=6)
-            ttk.Button(btns, text="⟲ Ripristina AI…", command=app.open_restore).pack(side="left")
-            ttk.Checkbutton(btns, text="Salva la sessione al termine", variable=app.sess_auto).pack(side="left", padx=8)
+            ttk.Separator(btns, orient="vertical").pack(side="left", fill="y", padx=6)
+            self.chk_btn = ttk.Menubutton(btns, text="🔍 Controlla i risultati ▾", state="disabled")
+            cm = tk.Menu(self.chk_btn, tearoff=0)
+            cm.add_command(label="Verifica il file selezionato", command=self.verify_selected)
+            cm.add_command(label="Verifica TUTTI i file prodotti (anche i pcap)", command=self.verify_all)
+            cm.add_separator()
+            cm.add_command(label="Apri il file selezionato", command=self.open_selected)
+            self.chk_btn["menu"] = cm
+            tip(self.chk_btn, "Cerca dati sensibili rimasti nei file prodotti. Doppio clic su un file = verifica.")
+            self.chk_btn.pack(side="left")
+            self.open_btn = ttk.Button(btns, text="📂 Apri output", command=self.open_out, state="disabled")
+            self.open_btn.pack(side="left", padx=6)
+            mb = ttk.Menubutton(btns, text="⋯ Altro ▾")
+            om = tk.Menu(mb, tearoff=0)
+            om.add_command(label="Sessioni salvate…", command=app.open_sessions)
+            om.add_command(label="Ripristina una risposta dell'IA…", command=app.open_restore)
+            om.add_separator()
+            om.add_checkbutton(label="Salva la sessione al termine", variable=app.sess_auto)
+            mb["menu"] = om
+            mb.pack(side="left")
+            self.tree.bind("<Double-1>", lambda e: self.verify_selected())
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._after = None
             self.bind("<FocusIn>", lambda ev: self._focus_sync(ev))
@@ -413,6 +432,8 @@ if tk is not None:
             self.go_btn.configure(state="disabled")
             self.cancel_btn.configure(state="normal")
             self.open_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            self.verify_res = {}
             self.t0 = time.time()
             self.total = sum(max(1, it.size) for it in todo)
             self.meter = EtaMeter(self.total)
@@ -501,6 +522,189 @@ if tk is not None:
         def nfiles(self):
             return sum(1 for it in self.items if it.kind != "binary")
 
+        # -- verifica / revisione dei file prodotti (testi e report pcap)
+        @property
+        def active(self):
+            return self.prof_name
+
+        def add_to_list(self, kind, values, quiet=False, raw=False):
+            """Usata da VerifyDialog: aggiunge alle liste del profilo scelto in questa finestra."""
+            vals = [v.strip() for v in values if v and v.strip() and "\n" not in v]
+            if not vals:
+                return 0
+            key = "ignore_values" if kind == "ignore" else "custom_terms"
+            lines = vals if (kind == "ignore" or raw) else format_terms(vals, "word")
+            txt, added, _dup = merge_lines(self._pdata()[key], lines)
+            if added:
+                self._store(key, txt)
+                self._load_profile()
+            return added
+
+        def _out_of(self, iid):
+            inf = self.row_info.get(iid) or {}
+            out = inf.get("out")
+            if inf and out and os.path.exists(out) and inf.get("counts") is not None and \
+                    any(r[1] == "ok" and r[2] is inf for r in getattr(self, "results", [])):
+                return out
+            return None
+
+        def verify_selected(self):
+            if self.running:
+                return
+            sel = self.tree.selection()
+            if not sel:
+                self.info.set("Seleziona nell'elenco un file gia' elaborato.")
+                return
+            out = self._out_of(sel[0])
+            if not out:
+                self.info.set("Questo file non e' stato prodotto (saltato, errore o non ancora elaborato).")
+                return
+            cached = self.verify_res.get(sel[0]) if hasattr(self, "verify_res") else None
+            if cached is not None:
+                self._show_findings(sel[0], cached)
+                return
+            self._run_verify([sel[0]], open_after=sel[0])
+
+        def verify_all(self):
+            if self.running:
+                return
+            ids = [i for i in self.tree.get_children() if self._out_of(i)]
+            if not ids:
+                self.info.set("Nessun file prodotto da verificare: avvia prima l'anonimizzazione.")
+                return
+            self._run_verify(ids)
+
+        def open_selected(self):
+            sel = self.tree.selection()
+            out = self._out_of(sel[0]) if sel else None
+            if out:
+                self._os_open(out)
+
+        def _run_verify(self, ids, open_after=None):
+            opts, custom, ignore, _ = self._params()
+            if not hasattr(self, "verify_res"):
+                self.verify_res = {}
+            self.running = True
+            self.go_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            q, ev, engine = queue.Queue(), threading.Event(), self.app.engine
+            self.cancel_ev = ev
+            self.cancel_btn.configure(state="normal")
+            work = [(i, self._out_of(i)) for i in ids]
+
+            def run():
+                try:
+                    for k, (iid, path) in enumerate(work):
+                        q.put(("start", k, iid))
+                        r = engine.verify(open_text_source(path)[0], opts, custom, ignore, cancel=ev)
+                        q.put(("res", iid, r))
+                    q.put(("done", None, None))
+                except BaseException as e:
+                    q.put(("done", e, None))
+            threading.Thread(target=run, daemon=True).start()
+            total = len(work)
+
+            def poll():
+                fin = None
+                try:
+                    while True:
+                        m = q.get_nowait()
+                        if m[0] == "start":
+                            self.info.set(f"Verifico il file {m[1] + 1} di {total}: {self.tree.item(m[2], 'text')}…")
+                            self.prog.configure(value=100.0 * m[1] / max(1, total))
+                        elif m[0] == "res":
+                            self.verify_res[m[1]] = m[2]
+                            n = len(m[2][0])
+                            base = self.tree.set(m[1], "stato").split(" · verifica")[0]
+                            self.tree.set(m[1], "stato", base + (f" · verifica: {n} sospetti" if n else " · verifica: pulito"))
+                            self.tree.item(m[1], tags=("err",) if n else ("ok",))
+                        elif m[0] == "done":
+                            fin = m
+                except queue.Empty:
+                    pass
+                if fin is None:
+                    self.after(150, poll)
+                    return
+                self.running = False
+                self.go_btn.configure(state="normal")
+                self.chk_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                self.prog.configure(value=100)
+                if isinstance(fin[1], Cancelled):
+                    self.info.set("Verifica annullata.")
+                    return
+                if fin[1] is not None:
+                    self.info.set(f"Verifica non riuscita: {type(fin[1]).__name__}: {fin[1]}")
+                    return
+                bad = [i for i in ids if i in self.verify_res and self.verify_res[i][0]]
+                self.info.set(f"Verifica: {len(bad)} file su {total} con elementi sospetti — doppio clic su un file "
+                              "per rivederli." if bad else f"✔ Verifica: nessun dato sospetto in {total} file.")
+                if open_after and open_after in self.verify_res and self.verify_res[open_after][0]:
+                    self._show_findings(open_after, self.verify_res[open_after])
+            self.after(100, poll)
+
+        def _show_findings(self, iid, res):
+            findings, trunc, notes = res
+            name = self.tree.item(iid, "text")
+            if not findings:
+                self.info.set(f"✔ {name}: nessun dato sospetto.")
+                return
+            dlg = VerifyDialog(self, findings, trunc, notes, False, "",
+                               head=f"⚠ {len(findings)}{'+' if trunc else ''} elementi sospetti in «{name}»",
+                               intro="Seleziona le righe e scegli cosa fare: le liste del profilo scelto in questa finestra "
+                                     "vengono aggiornate. Poi «Rianonimizza» rifa' solo questo file.")
+            self.wait_window(dlg)
+            if dlg.result == "rerun":
+                self._rerun_item(iid)
+
+        def _rerun_item(self, iid):
+            """Rianonimizza SOLO il file scelto (sovrascrivendo l'output) con le liste aggiornate, poi lo riverifica."""
+            k = next((i for i, v in self.rows.items() if v == iid), None)
+            if k is None or self.running:
+                return
+            it = self.items[k]
+            opts, custom, ignore, pcap_cfg = self._params()
+            exe = find_tshark(self.app.tshark_path)
+            q, ev, engine, dst = queue.Queue(), threading.Event(), self.app.engine, self.dst_var.get().strip()
+            self.running, self.cancel_ev = True, ev
+            self.go_btn.configure(state="disabled")
+            self.chk_btn.configure(state="disabled")
+            self.cancel_btn.configure(state="normal")
+            self.info.set(f"Rianonimizzo «{it.rel}»…")
+            self.verify_res.pop(iid, None)
+
+            def run():
+                try:
+                    res = batch_run(engine, [it], dst, opts, custom, ignore, False, pcap_cfg, exe, True, False, ev,
+                                    lambda *a: None)
+                    q.put((res, None))
+                except BaseException as e:
+                    q.put((None, e))
+            threading.Thread(target=run, daemon=True).start()
+
+            def poll():
+                try:
+                    res, err = q.get_nowait()
+                except queue.Empty:
+                    self.after(200, poll)
+                    return
+                self.running = False
+                self.go_btn.configure(state="normal")
+                self.chk_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                if err is not None or not res:
+                    self.info.set(f"Rianonimizzazione non riuscita: {err}")
+                    return
+                _it, status, inf = res[0]
+                self.row_info[iid] = inf
+                self.results = [r for r in self.results if r[0] is not it] + [(it, status, inf)]
+                self.tree.set(iid, "stato", "completato (rianonimizzato)" if status == "ok" else status)
+                self.tree.set(iid, "sost", f"{sum(inf['counts'].values()):,}" if status == "ok" else "")
+                self.verify_selected_after = iid
+                self.tree.selection_set(iid)
+                self._run_verify([iid], open_after=iid)
+            self.after(200, poll)
+
         def _finish(self, res, err):
             app = self.app
             app.busy = False
@@ -508,6 +712,8 @@ if tk is not None:
             self.go_btn.configure(state="normal")
             self.cancel_btn.configure(state="disabled")
             self.open_btn.configure(state="normal")
+            self.chk_btn.configure(state="normal")
+            self.verify_res = {}
             elapsed = time.time() - self.t0
             results = res if res is not None else self.results
             done_ok = sum(1 for _, st, _ in results if st == "ok")
@@ -540,7 +746,9 @@ if tk is not None:
                 self.eta.set(f"Output: {self.dst_var.get()}  ·  {msg}")
 
         def open_out(self):
-            d = self.dst_var.get()
+            self._os_open(self.dst_var.get())
+
+        def _os_open(self, d):
             try:
                 if sys.platform.startswith("win"):
                     os.startfile(d)

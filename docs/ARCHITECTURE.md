@@ -1,7 +1,7 @@
 # Prompt Anonymizer — architettura e mappa dei moduli
 
 > File **generato automaticamente** da `split_project.py` — non modificarlo a mano.
-> Sorgente: `prompt_anonymizer.py` (11,754 righe, sha256 `6655803dc1b0`) · generato il 2026-12-01
+> Sorgente: `prompt_anonymizer.py` (12,465 righe, sha256 `d9801dcc448a`) · generato il 2026-12-02
 
 ## Come riprendere il lavoro (anche con un'altra AI)
 
@@ -178,7 +178,7 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 
 ### `anonymizer/terms.py` — Termini personalizzati (word:/name:/regex:/id:), import da CSV/TXT, unione di liste
 
-~162 righe · dipende da: `data_names`, `patterns`, `textio` · usato da: `engine`, `gui_app`, `gui_dialogs`, `gui_pcap`
+~162 righe · dipende da: `data_names`, `patterns`, `textio` · usato da: `engine`, `gui_app`, `gui_batch`, `gui_dialogs`, `gui_pcap`
 
 - costanti/variabili (righe 1637-1638): `_ID_CLASSES`, `_ID_TPL_CACHE`
 - `compile_id_template(tpl)` (righe 1641-1698) Modello di matricola/username -> (regex compilata, None) oppure (None, messaggio d'errore).
@@ -480,14 +480,14 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 
 ### `anonymizer/gui_review.py` — GUI: finestra di revisione prima/dopo per file grandi (ReviewWindow)
 
-~324 righe · dipende da: `compat`, `constants`, `gui_theme`, `textio` · usato da: `gui_app`
+~324 righe · dipende da: `compat`, `constants`, `gui_theme`, `textio` · usato da: `gui_app`, `gui_pcap`
 
 - **class `ReviewWindow`** (righe 7411-7734) Revisione prima/dopo a pagine: originale e anonimizzato affiancati, con tutte le
   - metodi: __init__, _build, _pane, _yview, _xview, _wheel, load, _fill, _click, _popup, _add, _visible, select, _candidates, step, goto, find
 
 ### `anonymizer/gui_dialogs.py` — GUI: dialoghi di verifica finale e di import elenchi
 
-~446 righe · dipende da: `compat`, `constants`, `faker`, `gui_theme`, `local_ai`, `terms` · usato da: `gui_app`, `gui_pcap`
+~446 righe · dipende da: `compat`, `constants`, `faker`, `gui_theme`, `local_ai`, `terms` · usato da: `gui_app`, `gui_batch`, `gui_pcap`
 
 - **class `VerifyDialog`** (righe 7738-7832) Elenco dei dati sospetti rimasti nel risultato. result: proceed | cancel | rerun.
   - metodi: __init__, _sel, _add, _rerun, _proceed
@@ -502,7 +502,7 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 
 ### `anonymizer/gui_pcap.py` — GUI: finestra PCAP (originale/anonimizzato affiancati, profilo, regole, liste)
 
-~1,321 righe · dipende da: `batch`, `compat`, `config`, `constants`, `faker`, `gui_dialogs`, `gui_theme`, `pcap_defs`, `pcap_report`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `restore_docs`, `session`, `session_store`, `terms`, `textio` · usato da: `gui_app`
+~1,516 righe · dipende da: `batch`, `compat`, `config`, `constants`, `faker`, `gui_dialogs`, `gui_review`, `gui_theme`, `pcap_defs`, `pcap_report`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `restore_docs`, `session`, `session_store`, `terms`, `textio` · usato da: `gui_app`
 
 - `open_folder(path)` (righe 8195-8204)
 - `session_state_interactive(app, parent, path)` (righe 8206-8234) Legge una sessione chiedendo la password se serve (3 tentativi). None se annullato o non valida.
@@ -510,29 +510,29 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
   - metodi: __init__, _enc_toggled, refresh, _sel, load, merge, restore_with, rename, delete, import_file, save_current, reset_current
 - **class `RestoreWindow`** (righe 8457-8726) Dal testo (o dai file/cartelle) con i dati finti ai dati originali, con la mappatura attuale
   - metodi: __init__, _fill_maps, pick_file, _warn_dups, _faker, run_text, open_text, copy, save, run_file, _restore_doc, pick_in, pick_out, _log, run_folder
-- **class `PcapWindow`** (righe 8729-9520) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
-  - metodi: __init__, _build_card, _card_clear, _file_summary, _card_idle, _card_running, _card_tick, _card_hide, _cancel_load, start, _prof_data, _pcfg, _store, _params, _on_profile, refresh_profiles, _load_profile, _build_rules, _build_lists, _focus_sync, _set_list, _list_edited, _schedule, _show_cov, _yview, _wheel, _word_at, _popup, _add, _click, _cfg, _push, _auto, _small, _ts_changed, detect_zeek, pc_zeek_mode, _zeek_shown, pull_zeek, browse_ts …
+- **class `PcapWindow`** (righe 8729-9715) Sezione PCAP: campi propri; il risultato e' un report testuale gia' anonimizzato.
+  - metodi: __init__, _build_card, _card_clear, _file_summary, _card_idle, _card_running, _card_tick, _card_hide, _cancel_load, start, _prof_data, _pcfg, _store, _params, _on_profile, refresh_profiles, _load_profile, _build_rules, _build_lists, _focus_sync, _set_list, _list_edited, _schedule, _show_cov, _yview, _wheel, _word_at, _popup, _add, _clear_line, _focus_k, _step, _click, _cfg, _push, _auto, _small, _ts_changed, detect_zeek, pc_zeek_mode …
 
 ### `anonymizer/gui_batch.py` — GUI: finestra «Cartella» (anonimizza tutti i file di una directory con barra e stima dei tempi)
 
-~537 righe · dipende da: `batch`, `compat`, `config`, `constants`, `gui_theme`, `pcap_defs`, `pcap_tshark`, `textio` · usato da: `gui_app`
+~743 righe · dipende da: `batch`, `compat`, `config`, `constants`, `gui_dialogs`, `gui_theme`, `pcap_defs`, `pcap_tshark`, `terms`, `textio` · usato da: `gui_app`
 
-- **class `BatchWindow`** (righe 9522-10058) 
-  - metodi: __init__, _pdata, _store, _on_profile, _build_rules_tab, _opt_changed, _build_words_tab, _list_key, _list_edited, _build_pcap_tab, _open_pcap_win, _pcap_changed, _load_profile, pick_src, pick_dst, _focus_sync, _rescan_later, _scan, _params, start, cancel, _poll, _show_detail, nfiles, _finish, open_out, _close
+- **class `BatchWindow`** (righe 9718-10460) 
+  - metodi: __init__, _pdata, _store, _on_profile, _build_rules_tab, _opt_changed, _build_words_tab, _list_key, _list_edited, _build_pcap_tab, _open_pcap_win, _pcap_changed, _load_profile, pick_src, pick_dst, _focus_sync, _rescan_later, _scan, _params, start, cancel, _poll, _show_detail, nfiles, active, add_to_list, _out_of, verify_selected, verify_all, open_selected, _run_verify, _show_findings, _rerun_item, _finish, open_out, _os_open, _close
 
 ### `anonymizer/gui_app.py` — GUI: finestra principale (classe App)
 
-~1,531 righe · dipende da: `compat`, `config`, `constants`, `engine`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`, `gui_theme`, `local_ai`, `patterns`, `pcap_defs`, `session`, `session_store`, `terms`, `textio` · usato da: `app_main`
+~1,840 righe · dipende da: `compat`, `config`, `constants`, `engine`, `gui_batch`, `gui_dialogs`, `gui_pcap`, `gui_review`, `gui_theme`, `local_ai`, `patterns`, `pcap_defs`, `session`, `session_store`, `terms`, `textio` · usato da: `app_main`
 
-- **class `App`** (righe 10063-11593) 
+- **class `App`** (righe 10465-12304) 
   - metodi: __init__, _mono, _text, _build, _build_number_options, _int, num_opts, apply_num_config, _item_at, _ctx_value, _show_ctx, _popup, _popup_out, _ctx_add, add_to_list, _commit_lists, open_id_pattern, import_list, _tag_offsets, mark, unmark, _set_all, _defaults, current_settings, load_settings, config_dict, _write_config, _init_profiles, _refresh_profiles, _is_dirty, _update_dirty_label, _poll_dirty, _confirm_leave, _activate, on_profile_selected, save_profile, _ask_name, new_profile, rename_profile, delete_profile …
 
 ### `anonymizer/app_main.py` — Punto d'ingresso: riga di comando (--cli, --pcap) e avvio della GUI
 
 ~155 righe · dipende da: `compat`, `config`, `engine`, `faker`, `gui_app`, `pcap_defs`, `pcap_run`, `pcap_tshark`, `pcap_zeek`, `restore_docs`, `session`, `session_store`, `textio` · usato da: —
 
-- `main()` (righe 11597-11747)
-- costanti/variabili (righe 11750-11753): `multiprocessing`
+- `main()` (righe 12308-12458)
+- costanti/variabili (righe 12461-12464): `multiprocessing`
 
 ---
 
@@ -699,3 +699,33 @@ Un modulo importa solo da livelli inferiori: nessun ciclo.
 - `fake()`: user e id condividono il falso per lo stesso valore.
 - UI: `IdPatternDialog` (App e PcapWindow), `add_to_list(raw=True)`, `PcapWindow._add(raw=True)`.
 - Test: tests_data/t_idpat.py
+
+
+## Barra strumenti raggruppata (UX)
+- Finestra principale: gruppi numerati ① Testo (Carica ▾, Pulisci) · ② Anonimizza · ③ Usa il risultato (Copia, Salva) · Controlla ▾ (revisione, verifica, IA locale) · Altre sorgenti (PCAP, Cartella) · ⋯ Altro ▾ (mappatura, guida).
+- `Tooltip`/`tip()` su ogni pulsante; riga di flusso sotto la barra; `App.show_guide`; sash iniziali 430 px / 45%.
+
+
+## Finestre PCAP e Cartella (UX)
+- PCAP: barra a gruppi ① Cattura · ② Anonimizza (Avvia, Rigenera) · ③ Usa il report (Copia, Salva) · Controlla ▾ (regole, IA locale) · ⋯ Altro ▾ (Ripristina, Sessioni); schede rinominate (Cosa anonimizzare / Regole / Parole / ID / Copertura / Strumenti).
+- Cartella: «🔍 Controlla i risultati ▾» dopo l'elaborazione: verifica il file selezionato (anche doppio clic) o TUTTI i file prodotti (testi e report pcap); colonna Stato mostra «verifica: N sospetti»; `VerifyDialog` per file con aggiunta alle liste del profilo della finestra e «Rianonimizza» del solo file (`_rerun_item`) seguito da nuova verifica.
+- `_is_known_fake`: example.com/org/net non sono piu' falsi positivi in verifica.
+- Test: tests_data/gui_batchver.py
+
+
+## Avanzamento e evidenziazione (finestra principale)
+- Schermata di avanzamento sovrapposta ai riquadri (`_build_task_card`, `_tc_show/_tc_update/_tc_hide`): titolo, dettaglio, barra %, trascorso e stima rimanente, Annulla. `_run_task(..., card=testo)`; usata per testi >150k caratteri, anonimizzazione a blocchi, «Anonimizza un file» e caricamento file (`_load_into_editor`: lettura a blocchi + inserimento a pezzi).
+- Testi/file grandi: `_highlight_ix` evidenzia dall'indice sostituzioni solo la parte mostrata (max 20.000 voci per lato); dopo «Anonimizza un file» `_preview_file_result` mostra l'anteprima evidenziata (flag `inp_preview`: «Anonimizza» chiede se elaborare il file intero).
+- Test: tests_data/gui_card.py
+
+
+## Allineamento finestra principale / PCAP (clic, F3, righe)
+- Funzioni comuni: clic su un dato = evidenzia il corrispondente nell'altro pannello e mostra «originale → falso» nello stato; clic fuori da un dato = evidenzia la stessa riga; F3 / Maiusc+F3 (Alt+Giu'/Su) = successivo/precedente; tasto destro = «Non sostituire mai» / «Sostituisci sempre».
+- Principale: testi piccoli usano `nav`; testi/file grandi usano l'indice `ChangeIndex` (`_ix_ready/_ix_at/_ix_focus`, firma `_ix_sig` per invalidare se i riquadri cambiano). PCAP: `_focus_k`, `_step`.
+- Regola: ogni nuova funzione di navigazione/interazione sul risultato va implementata in entrambe (vedi questa sezione).
+- Test: tests_data/gui_align.py
+
+- Clic fuori da un dato: opzione «Evidenzia la riga al clic fuori da un dato» (menu ⋯ Altro, finestra principale e PCAP, condivisa e salvata in config `line_focus`, default spenta). Riga con tag tenue `focusline`, la selezione (`tag_raise("sel")`) resta sopra e copiabile. PCAP: focus esplicito + Ctrl+C + «Copia la selezione». Test: tests_data/gui_sel.py
+
+## Revisione e verifica in PCAP (parita con la finestra principale)
+- PcapWindow: «Revisione manuale (prima/dopo)…» (ReviewWindow con ChangeIndex costruito dal risultato), «Verifica con le regole» con VerifyDialog (aggiunta alle liste del profilo della finestra, «Rianonimizza» = regenerate), verifica finale prima di Copia/Salva (`_guarded`, variabile condivisa `app.verify_on`, voce nel menu Altro). `add_to_list` e `active` come BatchWindow. Test: tests_data/gui_pcapver.py

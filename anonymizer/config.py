@@ -138,7 +138,7 @@ def normalize_config(d):
     if active not in profiles:
         active = next(iter(profiles))
     cfg = {"version": 2, "active_profile": active, "profiles": profiles}
-    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy", "session_auto", "session_encrypt"):
+    for k in ("persist_mapping", "restore_numbers", "autosave", "verify_before_copy", "session_auto", "session_encrypt", "line_focus"):
         if isinstance(d.get(k), bool):
             cfg[k] = d[k]
     if isinstance(d.get("geometry"), str):

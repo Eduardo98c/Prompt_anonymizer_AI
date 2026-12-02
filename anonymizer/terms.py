@@ -68,7 +68,7 @@ def compile_id_template(tpl):
         res = (None, err)
     else:
         try:
-            res = (re.compile(r"(?<![A-Za-z0-9_])(?:" + "".join(out) + r")(?![A-Za-z0-9_])", re.I), None)
+            res = (re.compile(r"(?<![A-Za-z0-9])(?:" + "".join(out) + r")(?![A-Za-z0-9])", re.I), None)
         except re.error as e:
             res = (None, str(e))
     if len(_ID_TPL_CACHE) > 500:

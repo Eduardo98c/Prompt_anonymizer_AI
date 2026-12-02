@@ -536,6 +536,9 @@ def repo_extras(src_path, out_dir, notes_path):
     for cand in (os.path.join(HERE, "README_GITHUB.md"),):          # README per gli utenti (scritto a mano)
         if os.path.exists(cand):
             _copy(cand, os.path.join(out_dir, "README.md"))
+    lic = os.path.join(HERE, "LICENSE")                            # licenza (Apache 2.0)
+    if os.path.exists(lic):
+        _copy(lic, os.path.join(out_dir, "LICENSE"))
     for d in (os.path.join(HERE, "docs_assets"),):                 # immagini del README
         if os.path.isdir(d):
             for fn in os.listdir(d):
